@@ -6,6 +6,7 @@ import (
 	"iter"
 	"math"
 	"math/bits"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -152,7 +153,7 @@ type bucketPadded struct {
 // Field order matters: when the []bucketPadded slice is not cache-line
 // aligned, the last 8 bytes of each bucket share a cache line with the
 // next bucket's first 56 bytes. Keeping mu (written on every Store/Delete)
-// ahead of next (written only on overflow chain growth) avoids
+// ahead of next (written only when overflow buckets are linked or unlinked) avoids
 // invalidating neighboring buckets' hot read fields on every write.
 //
 // Reason: a []bucketPadded slice is not guaranteed to start cache-line
@@ -239,10 +240,12 @@ func NewMap[K comparable, V any](options ...func(*MapConfig)) *Map[K, V] {
 }
 
 // detectIntKey returns true if the key type is an integer type.
+// Checks kind, not type, so named types like `type ID int64` qualify too.
 func detectIntKey[K comparable]() bool {
-	var zero K
-	switch any(zero).(type) {
-	case int, uint, uintptr, int64, uint64, int32, uint32, int16, uint16, int8, uint8:
+	switch reflect.TypeFor[K]().Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Uintptr:
 		return true
 	default:
 		return false
@@ -273,6 +276,13 @@ func toUint64[K any](k K) uint64 {
 	default:
 		panic("unreachable")
 	}
+}
+
+func hashKey[K comparable, V any](table *mapTable[K, V], key K, intKey bool) uint64 {
+	if intKey {
+		return hashUint64(table.intSeed, toUint64(key))
+	}
+	return maphash.Comparable(table.seed, key)
 }
 
 func newMapTable[K comparable, V any](minTableLen int, seed maphash.Seed) *mapTable[K, V] {
@@ -318,6 +328,7 @@ func ToPlainMap[K comparable, V any](m *Map[K, V]) map[K]V {
 // The ok result indicates whether value was found in the map.
 func (m *Map[K, V]) Load(key K) (value V, ok bool) {
 	table := m.table.Load()
+	// Keep this dispatch inline: calling hashKey slows both integer and string loads.
 	var hash uint64
 	if m.intKey {
 		hash = hashUint64(table.intSeed, toUint64(key))
@@ -373,12 +384,7 @@ func (m *Map[K, V]) Store(key K, value V) {
 		)
 		table := m.table.Load()
 		tableLen := len(table.buckets)
-		var hash uint64
-		if m.intKey {
-			hash = hashUint64(table.intSeed, toUint64(key))
-		} else {
-			hash = maphash.Comparable(table.seed, key)
-		}
+		hash := hashKey(table, key, m.intKey)
 		h1 := h1(hash)
 		h2 := h2(hash)
 		h2w := broadcast(h2)
@@ -446,6 +452,7 @@ func (m *Map[K, V]) Store(key K, value V) {
 				if table.sumSize() > int64(growThreshold) {
 					// Need to grow the table. Then go for another attempt.
 					rootb.mu.Unlock()
+					// Pass the table whose full chain we observed, not a fresh load.
 					m.resize(table, mapGrowHint)
 					goto store_attempt
 				}
@@ -593,12 +600,7 @@ func (m *Map[K, V]) doCompute(
 		)
 		table := m.table.Load()
 		tableLen := len(table.buckets)
-		var hash uint64
-		if m.intKey {
-			hash = hashUint64(table.intSeed, toUint64(key))
-		} else {
-			hash = maphash.Comparable(table.seed, key)
-		}
+		hash := hashKey(table, key, m.intKey)
 		h1 := h1(hash)
 		h2 := h2(hash)
 		h2w := broadcast(h2)
@@ -650,6 +652,7 @@ func (m *Map[K, V]) doCompute(
 			rootb.mu.Unlock()
 			goto compute_attempt
 		}
+		var prevb *bucketPadded
 		b := rootb
 		for {
 			metaw := b.meta
@@ -674,6 +677,9 @@ func (m *Map[K, V]) doCompute(
 							newmetaw := setByte(metaw, 0, idx)
 							atomic.StoreUint64(&b.meta, newmetaw)
 							atomic.StorePointer(&b.entries[idx], nil)
+							if newmetaw == 0 && prevb != nil {
+								unlinkBucket(prevb, b)
+							}
 							rootb.mu.Unlock()
 							table.addSize(bidx, -1)
 							// Might need to shrink the table if we left bucket empty.
@@ -734,6 +740,7 @@ func (m *Map[K, V]) doCompute(
 				if table.sumSize() > int64(growThreshold) {
 					// Need to grow the table. Then go for another attempt.
 					rootb.mu.Unlock()
+					// Pass the table whose full chain we observed, not a fresh load.
 					m.resize(table, mapGrowHint)
 					goto compute_attempt
 				}
@@ -758,6 +765,7 @@ func (m *Map[K, V]) doCompute(
 					return newValue, computeOnly
 				}
 			}
+			prevb = b
 			b = (*bucketPadded)(b.next)
 		}
 	}
@@ -797,6 +805,11 @@ func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) {
 			return
 		}
 	}
+	// Avoid interrupting writers on a newer table for a stale grow request.
+	// Keep the post-CAS check too: the table can change after this load.
+	if hint == mapGrowHint && m.table.Load() != knownTable {
+		return
+	}
 	// Slow path.
 	seq := resizeSeq(m.resizeCtl.Load())
 	if seq&1 == 1 || !m.resizeCtl.CompareAndSwap(resizeCtl(seq, 0), resizeCtl(seq+1, 0)) {
@@ -808,6 +821,12 @@ func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) {
 	tableLen := len(table.buckets)
 	switch hint {
 	case mapGrowHint:
+		if table != knownTable {
+			// Caller saw full chain in older table, unlocked, then lost race:
+			// someone grew table in between. Growing again would double it twice.
+			m.cancelResize(seq)
+			return
+		}
 		// Grow the table with factor of 2.
 		// We must keep the same table seed here to keep the same hash codes
 		// allowing us to avoid locking destination buckets when resizing.
@@ -823,10 +842,7 @@ func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) {
 			newTable = newMapTable[K, V](tableLen>>1, table.seed)
 		} else {
 			// No need to shrink. Wake up all waiters and give up.
-			m.resizeMu.Lock()
-			m.resizeCtl.Store(resizeCtl(seq+2, 0))
-			m.resizeCond.Broadcast()
-			m.resizeMu.Unlock()
+			m.cancelResize(seq)
 			return
 		}
 	case mapClearHint:
@@ -862,6 +878,15 @@ func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) {
 	for !m.resizeCtl.CompareAndSwap(ctl, newCtl) {
 		runtime.Gosched()
 	}
+	m.resizeCond.Broadcast()
+	m.resizeMu.Unlock()
+}
+
+// cancelResize ends resize started by CAS to seq+1 without new table
+// and wakes up waiters.
+func (m *Map[K, V]) cancelResize(seq uint64) {
+	m.resizeMu.Lock()
+	m.resizeCtl.Store(resizeCtl(seq+2, 0))
 	m.resizeCond.Broadcast()
 	m.resizeMu.Unlock()
 }
@@ -949,12 +974,7 @@ func transferBucketUnsafe[K comparable, V any](
 		for i := range entriesPerMapBucket {
 			if eptr := b.entries[i]; eptr != nil {
 				e := (*entry[K, V])(eptr)
-				var hash uint64
-				if intKey {
-					hash = hashUint64(destTable.intSeed, toUint64(e.key))
-				} else {
-					hash = maphash.Comparable(destTable.seed, e.key)
-				}
+				hash := hashKey(destTable, e.key, intKey)
 				bidx := uint64(len(destTable.buckets)-1) & h1(hash)
 				destb := &destTable.buckets[bidx]
 				appendToBucket(h2(hash), e, destb)
@@ -1130,7 +1150,11 @@ delete_loop_attempt:
 			goto delete_loop_attempt
 		}
 
-		var bucketDeleted int
+		var (
+			bucketDeleted int
+			stopped       bool
+			prevb         *bucketPadded
+		)
 		b := rootb
 		for {
 			for i := range entriesPerMapBucket {
@@ -1150,27 +1174,29 @@ delete_loop_attempt:
 						}
 					}
 					if stop {
-						rootb.mu.Unlock()
-						totalDeleted += bucketDeleted
-						if bucketDeleted > 0 {
-							table.addSize(uint64(bidx), -bucketDeleted)
-						}
-						if anyBucketEmptied {
-							m.resize(table, mapShrinkHint)
-						}
-						return totalDeleted
+						stopped = true
+						break
 					}
 				}
 			}
-			if b.next == nil {
+			nextb := (*bucketPadded)(b.next)
+			if b.meta == 0 && prevb != nil {
+				unlinkBucket(prevb, b)
+			} else {
+				prevb = b
+			}
+			if stopped || nextb == nil {
 				break
 			}
-			b = (*bucketPadded)(b.next)
+			b = nextb
 		}
 		rootb.mu.Unlock()
 		if bucketDeleted > 0 {
 			totalDeleted += bucketDeleted
 			table.addSize(uint64(bidx), -bucketDeleted)
+		}
+		if stopped {
+			break
 		}
 	}
 	if anyBucketEmptied {
@@ -1187,6 +1213,15 @@ func (m *Map[K, V]) Clear() {
 // Size returns current size of the map.
 func (m *Map[K, V]) Size() int {
 	return int(m.table.Load().sumSize())
+}
+
+// unlinkBucket removes an empty overflow bucket, including the tail.
+// Every deletion path unlinks empty overflow buckets before releasing the
+// root lock, so only the root can remain empty in a chain.
+//
+// Leave b.next intact for lock-free readers already traversing b.
+func unlinkBucket(prevb, b *bucketPadded) {
+	atomic.StorePointer(&prevb.next, b.next)
 }
 
 // It is safe to use plain stores here because the destination bucket must be
@@ -1322,10 +1357,11 @@ func (m *Map[K, V]) Stats() MapStats {
 			if nentriesLocal == 0 {
 				stats.EmptyBuckets++
 			}
-			if b.next == nil {
+			bptr := atomic.LoadPointer(&b.next)
+			if bptr == nil {
 				break
 			}
-			b = (*bucketPadded)(atomic.LoadPointer(&b.next))
+			b = (*bucketPadded)(bptr)
 			stats.TotalBuckets++
 		}
 		if nentries < stats.MinEntries {
