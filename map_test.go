@@ -1184,6 +1184,7 @@ func TestMapDelete_UnlinksEmptyOverflowBucket(t *testing.T) {
 			for !stop.Load() {
 				p := phase.Load()
 				if p%2 == 0 {
+					runtime.Gosched()
 					continue
 				}
 				for _, k := range tail {
@@ -1194,6 +1195,51 @@ func TestMapDelete_UnlinksEmptyOverflowBucket(t *testing.T) {
 			}
 		}()
 	}
+	// Exercise lock-free traversal while overflow links change. Root keys
+	// remain present throughout; tail keys remain present during odd phases.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for !stop.Load() {
+			stats := m.Stats()
+			if stats.Size < len(root) {
+				t.Errorf("Stats missed permanent root entries: size %d", stats.Size)
+				return
+			}
+			p := phase.Load()
+			var seenRoot [EntriesPerMapBucket]bool
+			var seenTail [3]bool
+			m.RangeRelaxed(func(k, v int) bool {
+				if k != v {
+					t.Errorf("RangeRelaxed returned %d for key %d", v, k)
+				}
+				for i, key := range root {
+					if k == key {
+						seenRoot[i] = true
+					}
+				}
+				for i, key := range tail {
+					if k == key {
+						seenTail[i] = true
+					}
+				}
+				return true
+			})
+			for i, seen := range seenRoot {
+				if !seen {
+					t.Errorf("RangeRelaxed missed permanent root key %d", root[i])
+				}
+			}
+			if p%2 == 1 && phase.Load() == p {
+				for _, seen := range seenTail {
+					if !seen {
+						missing.Add(1)
+					}
+				}
+			}
+			runtime.Gosched()
+		}
+	}()
 	for r := range int64(20_000) {
 		for _, k := range middle {
 			m.Store(k, k)
@@ -1245,6 +1291,82 @@ func TestMapDeleteMatching_UnlinksEmptyOverflowBuckets(t *testing.T) {
 		if ok == middle[k] {
 			t.Fatalf("unexpected presence for %d: %v", k, ok)
 		}
+	}
+}
+
+func TestMapDelete_UnlinksEmptyTail(t *testing.T) {
+	for _, matching := range []bool{false, true} {
+		name := "Delete"
+		if matching {
+			name = "DeleteMatching"
+		}
+		t.Run(name, func(t *testing.T) {
+			m := NewMap[int, int]()
+			keys := MapKeysInRootBucket(m, EntriesPerMapBucket+1)
+			for _, k := range keys {
+				m.Store(k, k)
+			}
+			tailKey := keys[len(keys)-1]
+			for round := range 2 {
+				if l := MapChainLen(m); l != 2 {
+					t.Fatalf("expected a root and an occupied tail before deletion, got %d buckets", l)
+				}
+				if matching {
+					if n := m.DeleteMatching(func(k, v int) (bool, bool) {
+						return k == tailKey, k == tailKey
+					}); n != 1 {
+						t.Fatalf("expected one deletion, got %d", n)
+					}
+				} else {
+					m.Delete(tailKey)
+				}
+				if _, ok := m.Load(tailKey); ok {
+					t.Fatal("deleted tail key is still present")
+				}
+				if l := MapChainLen(m); l != 1 {
+					t.Fatalf("expected only the root after deleting the tail entry, got %d buckets", l)
+				}
+				if round == 0 {
+					m.Store(tailKey, tailKey)
+				} else if v, loaded := m.LoadOrStore(tailKey, tailKey); loaded || v != tailKey {
+					t.Fatalf("unexpected reinsertion result: %d, %v", v, loaded)
+				}
+				for _, k := range keys {
+					if v, ok := m.Load(k); !ok || v != k {
+						t.Fatalf("missing or incorrect value for key %d after reinsertion", k)
+					}
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkMapOverflowChurn(b *testing.B) {
+	for _, matching := range []bool{false, true} {
+		name := "Delete"
+		if matching {
+			name = "DeleteMatching"
+		}
+		b.Run(name, func(b *testing.B) {
+			m := NewMap[int, int]()
+			keys := MapKeysInRootBucket(m, EntriesPerMapBucket+1)
+			for _, k := range keys {
+				m.Store(k, k)
+			}
+			tailKey := keys[len(keys)-1]
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if matching {
+					m.DeleteMatching(func(k, v int) (bool, bool) {
+						return k == tailKey, false
+					})
+				} else {
+					m.Delete(tailKey)
+				}
+				m.Store(tailKey, tailKey)
+			}
+		})
 	}
 }
 

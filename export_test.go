@@ -62,7 +62,7 @@ func MapKeysInRootBucket[V any](m *Map[int, V], n int) []int {
 	mask := uint64(len(table.buckets) - 1)
 	keys := make([]int, 0, n)
 	for k := 0; len(keys) < n; k++ {
-		if h1(hashUint64(table.intSeed, toUint64(k)))&mask == 0 {
+		if h1(hashKey(table, k, m.intKey))&mask == 0 {
 			keys = append(keys, k)
 		}
 	}
