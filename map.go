@@ -787,21 +787,24 @@ func (m *Map[K, V]) waitForResize() {
 	m.resizeMu.Unlock()
 }
 
-func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) {
+// resize returns false if another resize was already running or started concurrently.
+// In that case, it helps with that resize and returns once it ends, without doing the requested resize.
+// Otherwise, it returns true.
+func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) bool {
 	knownTableLen := len(knownTable.buckets)
 	// Fast path for shrink attempts.
 	if hint == mapShrinkHint {
 		if m.growOnly ||
 			m.minTableLen == knownTableLen ||
 			knownTable.sumSize() > int64((knownTableLen*entriesPerMapBucket)/mapShrinkFraction) {
-			return
+			return true
 		}
 	}
 	// Slow path.
 	seq := resizeSeq(m.resizeCtl.Load())
 	if seq&1 == 1 || !m.resizeCtl.CompareAndSwap(resizeCtl(seq, 0), resizeCtl(seq+1, 0)) {
 		m.helpResize(seq)
-		return
+		return false
 	}
 	var newTable *mapTable[K, V]
 	table := m.table.Load()
@@ -827,7 +830,7 @@ func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) {
 			m.resizeCtl.Store(resizeCtl(seq+2, 0))
 			m.resizeCond.Broadcast()
 			m.resizeMu.Unlock()
-			return
+			return true
 		}
 	case mapClearHint:
 		newTable = newMapTable[K, V](m.minTableLen, maphash.MakeSeed())
@@ -864,6 +867,7 @@ func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) {
 	}
 	m.resizeCond.Broadcast()
 	m.resizeMu.Unlock()
+	return true
 }
 
 func (m *Map[K, V]) helpResize(seq uint64) {
@@ -1181,7 +1185,10 @@ delete_loop_attempt:
 
 // Clear deletes all keys and values currently stored in the map.
 func (m *Map[K, V]) Clear() {
-	m.resize(m.table.Load(), mapClearHint)
+	// If another resize is running, resize helps it finish and returns false without clearing.
+	// A grow or shrink copies all entries to the new table, so we must try again.
+	for !m.resize(m.table.Load(), mapClearHint) {
+	}
 }
 
 // Size returns current size of the map.
