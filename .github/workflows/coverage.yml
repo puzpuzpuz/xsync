@@ -17,7 +17,7 @@ jobs:
           go-version: ${{ matrix.go-version }}
 
       - name: Run coverage
-        run: go test -race -coverprofile=coverage.out -covermode=atomic
+        run: go test -timeout 15m -race -coverprofile=coverage.out -covermode=atomic
 
       - name: Publish to Codecov
         uses: codecov/codecov-action@75cd11691c0faa626561e295848008c8a7dddffe # v5

@@ -1745,29 +1745,33 @@ func TestMapClearDuringGrowth(t *testing.T) {
 		for i := range numOldEntries {
 			m.Store(i, i)
 		}
+		var stop atomic.Bool
 		var wg sync.WaitGroup
 		wg.Add(1)
-		// The writer only adds new keys, which makes the map grow.
+		// The writer only adds new keys, which makes the map grow. It runs until
+		// we catch it in a grow, so there is always another grow ahead.
 		go func() {
 			defer wg.Done()
-			for i := numOldEntries; i < 8*numOldEntries; i++ {
+			for i := numOldEntries; !stop.Load(); i++ {
 				m.Store(i, i)
 			}
 		}()
-		// Pick a random point in the writer's run to call Clear.
-		target := numOldEntries + rand.Intn(6*numOldEntries)
+		// Let the writer get to a random point first, so that runs catch grows
+		// of different table sizes.
+		target := numOldEntries + rand.Intn(5*numOldEntries)
 		for m.Size() < target {
 			runtime.Gosched()
 		}
-		// Size stays the same while the writer is busy in a grow.
-		last, same := m.Size(), 0
-		for same < 1000 {
-			if cur := m.Size(); cur == last {
-				same++
-			} else {
-				last, same = cur, 0
-			}
+		// Wait until the writer is in the middle of a grow. With GOMAXPROCS=1,
+		// this loop only sees a grow when the scheduler preempts the writer
+		// during one, which may take a few time slices.
+		for !MapResizing(m) {
+			runtime.Gosched()
 		}
+		size := m.Size()
+		// The writer only checks stop between stores, so it finishes the grow
+		// it's in first, and Clear overlaps that grow.
+		stop.Store(true)
 		m.Clear()
 		// Any old key still present means Clear did not clear.
 		left := 0
@@ -1778,7 +1782,8 @@ func TestMapClearDuringGrowth(t *testing.T) {
 		}
 		wg.Wait()
 		if left > 0 {
-			t.Fatalf("run %d: %d of %d old entries left after Clear", run, left, numOldEntries)
+			t.Fatalf("run %d: %d of %d old entries left after Clear (target size %d, size %d when Clear was called)",
+				run, left, numOldEntries, target, size)
 		}
 	}
 }
