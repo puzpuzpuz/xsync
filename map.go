@@ -787,9 +787,11 @@ func (m *Map[K, V]) waitForResize() {
 	m.resizeMu.Unlock()
 }
 
-// resize returns false if another resize was already running or started concurrently.
-// In that case, it helps with that resize and returns once it ends, without doing the requested resize.
-// Otherwise, it returns true.
+// resize returns true if it did the requested resize or found that none was needed.
+// It returns false if another resize was already running or started concurrently.
+// In that case, it may help with that resize and wait for it to end, but it may also
+// return while that resize is still running. Callers that need their own resize
+// must call it again.
 func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) bool {
 	knownTableLen := len(knownTable.buckets)
 	// Fast path for shrink attempts.
@@ -1185,7 +1187,7 @@ delete_loop_attempt:
 
 // Clear deletes all keys and values currently stored in the map.
 func (m *Map[K, V]) Clear() {
-	// If another resize is running, resize helps it finish and returns false without clearing.
+	// If another resize is running, resize returns false without clearing.
 	// A grow or shrink copies all entries to the new table, so we must try again.
 	for !m.resize(m.table.Load(), mapClearHint) {
 	}

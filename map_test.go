@@ -1754,12 +1754,17 @@ func TestMapClearDuringGrowth(t *testing.T) {
 				m.Store(i, i)
 			}
 		}()
-		// Pick a random point in the writer's run to call Clear.
-		target := numOldEntries + rand.Intn(6*numOldEntries)
+		// Pick a random point in the writer's run to call Clear. The writer's last
+		// grow starts after 122,880 entries (32,768 buckets), so stay below that
+		// to make sure there is still a grow ahead.
+		target := numOldEntries + rand.Intn(5*numOldEntries)
 		for m.Size() < target {
 			runtime.Gosched()
 		}
 		// Size stays the same while the writer is busy in a grow.
+		// Don't yield in this loop: with GOMAXPROCS=1, the writer would then run
+		// between the reads, Size would only settle once the writer is done,
+		// and Clear would never overlap a grow.
 		last, same := m.Size(), 0
 		for same < 1000 {
 			if cur := m.Size(); cur == last {
