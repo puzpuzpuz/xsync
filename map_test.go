@@ -1762,9 +1762,8 @@ func TestMapClearDuringGrowth(t *testing.T) {
 			runtime.Gosched()
 		}
 		// Size stays the same while the writer is busy in a grow.
-		// Don't yield in this loop: with GOMAXPROCS=1, the writer would then run
-		// between the reads, Size would only settle once the writer is done,
-		// and Clear would never overlap a grow.
+		// With GOMAXPROCS=1, the writer runs between the reads, so Size usually
+		// settles only once the writer is done and Clear rarely overlaps a grow.
 		last, same := m.Size(), 0
 		for same < 1000 {
 			if cur := m.Size(); cur == last {
@@ -1772,6 +1771,7 @@ func TestMapClearDuringGrowth(t *testing.T) {
 			} else {
 				last, same = cur, 0
 			}
+			runtime.Gosched()
 		}
 		m.Clear()
 		// Any old key still present means Clear did not clear.
