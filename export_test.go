@@ -48,3 +48,8 @@ func NextPowOf2(v uint64) uint64 {
 func HashUint64(seed, v uint64) uint64 {
 	return hashUint64(seed, v)
 }
+
+// MapResizing reports whether a grow, shrink or clear of m is in progress.
+func MapResizing[K comparable, V any](m *Map[K, V]) bool {
+	return resizeSeq(m.resizeCtl.Load())&1 == 1
+}
