@@ -787,7 +787,13 @@ func (m *Map[K, V]) waitForResize() {
 	m.resizeMu.Unlock()
 }
 
-// resize returns true if it did the requested resize or found that none was needed.
+// resize grows, shrinks or clears the current table, depending on hint.
+// A shrink is skipped if it isn't needed (grow-only map, table at its minimum
+// length, or table not sparse enough), checking knownTable first and then the
+// current table. A grow doubles the current table without checking whether it
+// is still knownTable.
+//
+// resize returns true if it did the resize or skipped an unneeded shrink.
 // It returns false if another resize was already running or started concurrently.
 // In that case, it may help with that resize and wait for it to end, but it may also
 // return while that resize is still running. Callers that need their own resize
