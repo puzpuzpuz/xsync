@@ -1736,6 +1736,53 @@ func TestMapParallelClear(t *testing.T) {
 	}
 }
 
+func TestMapClearDuringGrowth(t *testing.T) {
+	const numRuns = 5
+	const numOldEntries = 20_000
+	for run := range numRuns {
+		m := NewMap[int, int]()
+		// Old keys: written once here and never again.
+		for i := range numOldEntries {
+			m.Store(i, i)
+		}
+		var wg sync.WaitGroup
+		wg.Add(1)
+		// The writer only adds new keys, which makes the map grow.
+		go func() {
+			defer wg.Done()
+			for i := numOldEntries; i < 8*numOldEntries; i++ {
+				m.Store(i, i)
+			}
+		}()
+		// Pick a random point in the writer's run to call Clear.
+		target := numOldEntries + rand.Intn(6*numOldEntries)
+		for m.Size() < target {
+			runtime.Gosched()
+		}
+		// Size stays the same while the writer is busy in a grow.
+		last, same := m.Size(), 0
+		for same < 1000 {
+			if cur := m.Size(); cur == last {
+				same++
+			} else {
+				last, same = cur, 0
+			}
+		}
+		m.Clear()
+		// Any old key still present means Clear did not clear.
+		left := 0
+		for i := range numOldEntries {
+			if _, ok := m.Load(i); ok {
+				left++
+			}
+		}
+		wg.Wait()
+		if left > 0 {
+			t.Fatalf("run %d: %d of %d old entries left after Clear", run, left, numOldEntries)
+		}
+	}
+}
+
 func parallelSeqMapStorer(t *testing.T, m *Map[string, int], storeEach, numIters, numEntries int, cdone chan bool) {
 	for range numIters {
 		for j := range numEntries {
