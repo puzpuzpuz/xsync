@@ -1190,6 +1190,7 @@ func (m *Map[K, V]) Clear() {
 	// If another resize is running, resize returns false without clearing.
 	// A grow or shrink copies all entries to the new table, so we must try again.
 	for !m.resize(m.table.Load(), mapClearHint) {
+		runtime.Gosched()
 	}
 }
 
