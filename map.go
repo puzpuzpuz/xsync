@@ -512,6 +512,11 @@ func (m *Map[K, V]) LoadAndStore(key K, value V) (actual V, loaded bool) {
 // is executed. It means that modifications on other entries in
 // the bucket will be blocked until the valueFn executes. Consider
 // this when the function includes long-running operations.
+//
+// valueFn must not modify the map, including calls to [Map.Clear],
+// or iterate it with [Map.Range] or [Map.All]. Such calls may wait
+// for the locked bucket, directly or through a concurrent resize
+// that waits for it, and deadlock.
 func (m *Map[K, V]) LoadOrCompute(
 	key K,
 	valueFn func() (newValue V, cancel bool),
@@ -553,6 +558,11 @@ func (m *Map[K, V]) LoadOrCompute(
 // is executed. It means that modifications on other entries in
 // the bucket will be blocked until the valueFn executes. Consider
 // this when the function includes long-running operations.
+//
+// valueFn must not modify the map, including calls to [Map.Clear],
+// or iterate it with [Map.Range] or [Map.All]. Such calls may wait
+// for the locked bucket, directly or through a concurrent resize
+// that waits for it, and deadlock.
 func (m *Map[K, V]) Compute(
 	key K,
 	valueFn func(oldValue V, loaded bool) (newValue V, op ComputeOp),
@@ -790,10 +800,11 @@ func (m *Map[K, V]) waitForResize() {
 // resize grows, shrinks or clears the current table, depending on hint.
 // A shrink is skipped if it isn't needed (grow-only map, table at its minimum
 // length, or table not sparse enough), checking knownTable first and then the
-// current table. A grow doubles the current table without checking whether it
-// is still knownTable.
+// current table. A grow is skipped if the current table is no longer knownTable:
+// the caller checked knownTable against the grow threshold, and another resize
+// has replaced it since then. The caller then checks the current table again.
 //
-// resize returns true if it did the resize or skipped an unneeded shrink.
+// resize returns true if it did the resize or skipped an unneeded grow or shrink.
 // It returns false if another resize was already running or started concurrently.
 // In that case, it may help with that resize and wait for it to end, but it may also
 // return while that resize is still running. Callers that need their own resize
@@ -819,6 +830,12 @@ func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) bool 
 	tableLen := len(table.buckets)
 	switch hint {
 	case mapGrowHint:
+		if table != knownTable {
+			// Another resize replaced the table after the caller saw it
+			// as overloaded. Give up and let the caller check the new one.
+			m.cancelResize(seq)
+			return true
+		}
 		// Grow the table with factor of 2.
 		// We must keep the same table seed here to keep the same hash codes
 		// allowing us to avoid locking destination buckets when resizing.
@@ -833,11 +850,8 @@ func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) bool 
 			m.totalShrinks.Add(1)
 			newTable = newMapTable[K, V](tableLen>>1, table.seed)
 		} else {
-			// No need to shrink. Wake up all waiters and give up.
-			m.resizeMu.Lock()
-			m.resizeCtl.Store(resizeCtl(seq+2, 0))
-			m.resizeCond.Broadcast()
-			m.resizeMu.Unlock()
+			// No need to shrink. Give up.
+			m.cancelResize(seq)
 			return true
 		}
 	case mapClearHint:
@@ -848,10 +862,7 @@ func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) bool 
 
 	// Copy the data only if we're not clearing the map.
 	if hint != mapClearHint {
-		// Set up cooperative transfer state.
-		// Next table must be published as the last step.
-		m.resizeIdx.Store(0)
-		m.nextTable.Store(newTable)
+		m.publishNextTable(newTable)
 		// Copy the buckets.
 		m.transfer(table, newTable)
 	}
@@ -878,15 +889,51 @@ func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) bool 
 	return true
 }
 
+// publishNextTable sets up the cooperative transfer to newTable and wakes up
+// the goroutines waiting in helpResize, so that they help with the transfer.
+func (m *Map[K, V]) publishNextTable(newTable *mapTable[K, V]) {
+	// Next table must be published as the last step.
+	m.resizeIdx.Store(0)
+	m.nextTable.Store(newTable)
+	m.resizeMu.Lock()
+	m.resizeCond.Broadcast()
+	m.resizeMu.Unlock()
+}
+
+// cancelResize ends the resize started by the CAS from seq to seq+1
+// without replacing the table, and wakes up all waiters.
+func (m *Map[K, V]) cancelResize(seq uint64) {
+	m.resizeMu.Lock()
+	m.resizeCtl.Store(resizeCtl(seq+2, 0))
+	m.resizeCond.Broadcast()
+	m.resizeMu.Unlock()
+}
+
+// waitForNextTable blocks until the resize with the given seq publishes its
+// next table or ends.
+func (m *Map[K, V]) waitForNextTable(seq uint64) {
+	m.resizeMu.Lock()
+	for resizeSeq(m.resizeCtl.Load()) == seq {
+		nextTable := m.nextTable.Load()
+		if nextTable != nil && nextTable != m.table.Load() {
+			break
+		}
+		m.resizeCond.Wait()
+	}
+	m.resizeMu.Unlock()
+}
+
 func (m *Map[K, V]) helpResize(seq uint64) {
 	for {
 		table := m.table.Load()
 		nextTable := m.nextTable.Load()
 		if resizeSeq(m.resizeCtl.Load()) == seq {
 			if nextTable == nil || nextTable == table {
-				// Carry on until the next table is set by the main
-				// resize goroutine or until the resize finishes.
-				runtime.Gosched()
+				// The main resize goroutine hasn't published the next table
+				// yet, or is about to finish. A clear never publishes one.
+				// Sleep instead of spinning: the next table may take long
+				// to allocate, and a clear takes as long as that.
+				m.waitForNextTable(seq)
 				continue
 			}
 			// The resize is still in-progress, so let's try registering
@@ -1120,6 +1167,11 @@ func (m *Map[K, V]) AllRelaxed() iter.Seq2[K, V] {
 // deletions. It means that modifications on other entries in
 // the bucket will be blocked until f executes. Consider this when
 // the function includes long-running operations.
+//
+// f must not modify the map, including calls to [Map.Clear], or
+// iterate it with [Map.Range] or [Map.All]. Such calls may wait
+// for the locked bucket, directly or through a concurrent resize
+// that waits for it, and deadlock.
 func (m *Map[K, V]) DeleteMatching(f func(key K, value V) (delete, stop bool)) int {
 	var totalDeleted int
 	var anyBucketEmptied bool

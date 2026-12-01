@@ -1,5 +1,7 @@
 package xsync
 
+import "runtime"
+
 const (
 	EntriesPerMapBucket           = entriesPerMapBucket
 	MapLoadFactor                 = mapLoadFactor
@@ -52,4 +54,51 @@ func HashUint64(seed, v uint64) uint64 {
 // MapResizing reports whether a grow, shrink or clear of m is in progress.
 func MapResizing[K comparable, V any](m *Map[K, V]) bool {
 	return resizeSeq(m.resizeCtl.Load())&1 == 1
+}
+
+// MapTable is a hash table of a Map.
+type MapTable[K comparable, V any] = mapTable[K, V]
+
+// MapCurrentTable returns the current hash table of m.
+func MapCurrentTable[K comparable, V any](m *Map[K, V]) *MapTable[K, V] {
+	return m.table.Load()
+}
+
+// MapGrow asks m to grow, like a writer that found table over the grow
+// threshold does.
+func MapGrow[K comparable, V any](m *Map[K, V], table *MapTable[K, V]) {
+	m.resize(table, mapGrowHint)
+}
+
+// MapStartResize starts a resize of m like resize does, but doesn't allocate
+// or publish a next table. Pass the returned seq to the functions below to
+// continue or end the resize. m must not be resizing.
+func MapStartResize[K comparable, V any](m *Map[K, V]) (seq uint64) {
+	seq = resizeSeq(m.resizeCtl.Load())
+	if !m.resizeCtl.CompareAndSwap(resizeCtl(seq, 0), resizeCtl(seq+1, 0)) {
+		panic("map is resizing")
+	}
+	return seq
+}
+
+// MapPublishGrowTable publishes the next table for a resize started with
+// MapStartResize, so that waiting goroutines copy the entries to it. The next
+// table is twice as large as the current one.
+func MapPublishGrowTable[K comparable, V any](m *Map[K, V]) {
+	table := m.table.Load()
+	m.publishNextTable(newMapTable[K, V](len(table.buckets)<<1, table.seed))
+}
+
+// MapEndResize ends a resize started with MapStartResize. If a next table was
+// published, it replaces the current table, so all entries must have been
+// copied to it.
+func MapEndResize[K comparable, V any](m *Map[K, V], seq uint64) {
+	for resizeHelpers(m.resizeCtl.Load()) != 0 {
+		runtime.Gosched()
+	}
+	if nextTable := m.nextTable.Load(); nextTable != nil {
+		m.table.Store(nextTable)
+		m.nextTable.Store(nil)
+	}
+	m.cancelResize(seq)
 }

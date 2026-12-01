@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1784,6 +1785,119 @@ func TestMapClearDuringGrowth(t *testing.T) {
 		if left > 0 {
 			t.Fatalf("run %d: %d of %d old entries left after Clear (target size %d, size %d when Clear was called)",
 				run, left, numOldEntries, target, size)
+		}
+	}
+}
+
+func TestMapStaleGrow(t *testing.T) {
+	m := NewMap[int, int]()
+	// A writer finds the table over the grow threshold, but another
+	// goroutine grows it before the writer calls resize.
+	table := MapCurrentTable(m)
+	MapGrow(m, table)
+	MapGrow(m, table)
+	stats := m.Stats()
+	if stats.RootBuckets != 2*DefaultMinMapTableLen || stats.TotalGrowths != 1 {
+		t.Fatalf("stale grow after a grow: %d root buckets and %d growths, expected %d and 1",
+			stats.RootBuckets, stats.TotalGrowths, 2*DefaultMinMapTableLen)
+	}
+	// Same, but Clear replaces the table.
+	table = MapCurrentTable(m)
+	m.Clear()
+	MapGrow(m, table)
+	stats = m.Stats()
+	if stats.RootBuckets != DefaultMinMapTableLen || stats.TotalGrowths != 1 {
+		t.Fatalf("stale grow after a clear: %d root buckets and %d growths, expected %d and 1",
+			stats.RootBuckets, stats.TotalGrowths, DefaultMinMapTableLen)
+	}
+	if MapResizing(m) {
+		t.Fatal("skipped grow did not end the resize")
+	}
+	// A grow of the current table still grows it.
+	MapGrow(m, MapCurrentTable(m))
+	stats = m.Stats()
+	if stats.RootBuckets != 2*DefaultMinMapTableLen || stats.TotalGrowths != 2 {
+		t.Fatalf("grow: %d root buckets and %d growths, expected %d and 2",
+			stats.RootBuckets, stats.TotalGrowths, 2*DefaultMinMapTableLen)
+	}
+}
+
+// waitForTestGoroutineToSleepIn waits until a goroutine started by the test
+// sleeps on a sync.Cond in the given Map method. It returns false if that
+// doesn't happen within a few seconds.
+func waitForTestGoroutineToSleepIn(t *testing.T, method string) bool {
+	buf := make([]byte, 1<<20)
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		stacks := string(buf[:runtime.Stack(buf, true)])
+		for _, g := range strings.Split(stacks, "\n\n") {
+			if strings.Contains(g, "[sync.Cond.Wait") &&
+				strings.Contains(g, ")."+method+"(") &&
+				strings.Contains(g, t.Name()+".func") {
+				return true
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return false
+}
+
+func TestMapWriterSleepsWhileResizeHasNoNextTable(t *testing.T) {
+	m := NewMap[int, int]()
+	// Writers see this while a grow or shrink allocates the next table,
+	// and during a whole clear, which never publishes one.
+	seq := MapStartResize(m)
+	done := make(chan struct{})
+	go func() {
+		m.Store(1, 1)
+		close(done)
+	}()
+	slept := waitForTestGoroutineToSleepIn(t, "waitForNextTable")
+	MapEndResize(m, seq)
+	<-done
+	if !slept {
+		t.Fatal("writer did not sleep while the resize had no next table")
+	}
+	if v, ok := m.Load(1); !ok || v != 1 {
+		t.Fatalf("value for 1 was not found or different: %v", v)
+	}
+}
+
+func TestMapSleepingWriterHelpsWithTransfer(t *testing.T) {
+	const numEntries = 1000
+	m := NewMap[int, int]()
+	for i := range numEntries {
+		m.Store(i, i)
+	}
+	rootBuckets := m.Stats().RootBuckets
+	seq := MapStartResize(m)
+	done := make(chan struct{})
+	go func() {
+		m.Store(-1, -1)
+		close(done)
+	}()
+	if !waitForTestGoroutineToSleepIn(t, "waitForNextTable") {
+		MapEndResize(m, seq)
+		<-done
+		t.Fatal("writer did not sleep while the resize had no next table")
+	}
+	// Nothing else copies the entries, so the writer must wake up and copy
+	// them all. Then it sleeps until the resize ends.
+	MapPublishGrowTable(m)
+	helped := waitForTestGoroutineToSleepIn(t, "waitForResize")
+	MapEndResize(m, seq)
+	<-done
+	if !helped {
+		t.Fatal("writer did not wake up to help with the transfer")
+	}
+	if stats := m.Stats(); stats.RootBuckets != 2*rootBuckets {
+		t.Fatalf("%d root buckets, expected %d", stats.RootBuckets, 2*rootBuckets)
+	}
+	if size := m.Size(); size != numEntries+1 {
+		t.Fatalf("size of %d was expected, got: %d", numEntries+1, size)
+	}
+	for i := -1; i < numEntries; i++ {
+		if v, ok := m.Load(i); !ok || v != i {
+			t.Fatalf("value for %d was not found or different: %v", i, v)
 		}
 	}
 }
