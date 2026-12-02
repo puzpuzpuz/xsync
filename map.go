@@ -113,15 +113,22 @@ type Map[K comparable, V any] struct {
 	// the current number of resize helpers (lower 5 bits);
 	// odd values of resize sequence mean in-progress resize
 	resizeCtl atomic.Uint64
-	// only used along with resizeCond
-	resizeMu sync.Mutex
-	// used to wake up resize waiters (concurrent writes)
+	// resizeMu and resizeCond let goroutines sleep until a resize publishes
+	// nextTable (waitForNextTable) or ends (waitForResize). Any change that can
+	// end such a wait (publishing nextTable, or moving resizeCtl to the next
+	// seq) must be followed by a Broadcast with resizeMu held, or waiters may
+	// sleep forever. publishNextTable, cancelResize and endResize do that.
+	resizeMu   sync.Mutex
 	resizeCond sync.Cond
 	// transfer progress index for resize
 	resizeIdx   atomic.Int64
 	minTableLen int
 	growOnly    bool
 	intKey      bool
+	// number of goroutines sleeping on resizeCond; protected by resizeMu.
+	// It's an int32 placed after the bools to fit into the padding there,
+	// so that it doesn't make the struct larger.
+	resizeWaiters int32
 }
 
 type mapTable[K comparable, V any] struct {
@@ -512,6 +519,14 @@ func (m *Map[K, V]) LoadAndStore(key K, value V) (actual V, loaded bool) {
 // is executed. It means that modifications on other entries in
 // the bucket will be blocked until the valueFn executes. Consider
 // this when the function includes long-running operations.
+//
+// valueFn must not modify the map, including calls to [Map.Clear],
+// or iterate it with [Map.Range], [Map.All] or [ToPlainMap], and it
+// must not wait for another goroutine that does. Such calls may wait
+// for the locked bucket, directly or through a concurrent resize
+// that waits for it, and deadlock. Reads that don't lock buckets,
+// such as [Map.Load], [Map.RangeRelaxed], [Map.AllRelaxed] and
+// [Map.Size], are safe.
 func (m *Map[K, V]) LoadOrCompute(
 	key K,
 	valueFn func() (newValue V, cancel bool),
@@ -553,6 +568,14 @@ func (m *Map[K, V]) LoadOrCompute(
 // is executed. It means that modifications on other entries in
 // the bucket will be blocked until the valueFn executes. Consider
 // this when the function includes long-running operations.
+//
+// valueFn must not modify the map, including calls to [Map.Clear],
+// or iterate it with [Map.Range], [Map.All] or [ToPlainMap], and it
+// must not wait for another goroutine that does. Such calls may wait
+// for the locked bucket, directly or through a concurrent resize
+// that waits for it, and deadlock. Reads that don't lock buckets,
+// such as [Map.Load], [Map.RangeRelaxed], [Map.AllRelaxed] and
+// [Map.Size], are safe.
 func (m *Map[K, V]) Compute(
 	key K,
 	valueFn func(oldValue V, loaded bool) (newValue V, op ComputeOp),
@@ -779,36 +802,63 @@ func resizeCtl(seq uint64, helpers uint64) uint64 {
 	return (seq << 5) | (helpers & maxResizeHelpersLimit)
 }
 
-func (m *Map[K, V]) waitForResize() {
+// waitForResize blocks until the resize with the given seq ends. It doesn't
+// wait for the resizes that start after it: the caller retries its operation,
+// so it helps with those instead of sleeping through them.
+func (m *Map[K, V]) waitForResize(seq uint64) {
 	m.resizeMu.Lock()
-	for resizeSeq(m.resizeCtl.Load())&1 == 1 {
-		m.resizeCond.Wait()
+	for resizeSeq(m.resizeCtl.Load()) == seq {
+		m.waitOnResizeCond()
 	}
 	m.resizeMu.Unlock()
+}
+
+// waitOnResizeCond sleeps until the next Broadcast on resizeCond.
+// The caller must hold resizeMu.
+func (m *Map[K, V]) waitOnResizeCond() {
+	m.resizeWaiters++
+	m.resizeCond.Wait()
+	m.resizeWaiters--
 }
 
 // resize grows, shrinks or clears the current table, depending on hint.
 // A shrink is skipped if it isn't needed (grow-only map, table at its minimum
 // length, or table not sparse enough), checking knownTable first and then the
-// current table. A grow doubles the current table without checking whether it
-// is still knownTable.
+// current table. A grow is skipped if the current table is no longer knownTable,
+// because another resize may have replaced it since the caller checked it
+// against the grow threshold. This is checked before and after starting the
+// resize. The caller then checks the current table again.
 //
-// resize returns true if it did the resize or skipped an unneeded shrink.
+// resize returns true if it did the resize or skipped an unneeded grow or shrink.
 // It returns false if another resize was already running or started concurrently.
 // In that case, it may help with that resize and wait for it to end, but it may also
 // return while that resize is still running. Callers that need their own resize
 // must call it again.
 func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) bool {
 	knownTableLen := len(knownTable.buckets)
-	// Fast path for shrink attempts.
-	if hint == mapShrinkHint {
+	switch hint {
+	case mapGrowHint:
+		// Fast path for stale grow attempts. Skipping them here means that
+		// they don't start a resize, which would make writers wait for it
+		// and other resizes fail to start.
+		if m.table.Load() != knownTable {
+			return true
+		}
+	case mapShrinkHint:
+		// Fast path for shrink attempts.
 		if m.growOnly ||
 			m.minTableLen == knownTableLen ||
 			knownTable.sumSize() > int64((knownTableLen*entriesPerMapBucket)/mapShrinkFraction) {
 			return true
 		}
 	}
-	// Slow path.
+	return m.resizeSlow(knownTable, hint)
+}
+
+// resizeSlow is the slow path of resize: it starts a resize and, unless the
+// grow or shrink turns out to be unneeded, does it. It doesn't depend on the
+// fast path checks of resize, because the table may change right after them.
+func (m *Map[K, V]) resizeSlow(knownTable *mapTable[K, V], hint mapResizeHint) bool {
 	seq := resizeSeq(m.resizeCtl.Load())
 	if seq&1 == 1 || !m.resizeCtl.CompareAndSwap(resizeCtl(seq, 0), resizeCtl(seq+1, 0)) {
 		m.helpResize(seq)
@@ -819,6 +869,13 @@ func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) bool 
 	tableLen := len(table.buckets)
 	switch hint {
 	case mapGrowHint:
+		if table != knownTable {
+			// Another resize replaced the table after the caller saw it
+			// as overloaded, and after the fast path check in resize.
+			// Give up and let the caller check the new one.
+			m.cancelResize(seq)
+			return true
+		}
 		// Grow the table with factor of 2.
 		// We must keep the same table seed here to keep the same hash codes
 		// allowing us to avoid locking destination buckets when resizing.
@@ -833,11 +890,8 @@ func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) bool 
 			m.totalShrinks.Add(1)
 			newTable = newMapTable[K, V](tableLen>>1, table.seed)
 		} else {
-			// No need to shrink. Wake up all waiters and give up.
-			m.resizeMu.Lock()
-			m.resizeCtl.Store(resizeCtl(seq+2, 0))
-			m.resizeCond.Broadcast()
-			m.resizeMu.Unlock()
+			// No need to shrink. Give up.
+			m.cancelResize(seq)
 			return true
 		}
 	case mapClearHint:
@@ -848,14 +902,29 @@ func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) bool 
 
 	// Copy the data only if we're not clearing the map.
 	if hint != mapClearHint {
-		// Set up cooperative transfer state.
-		// Next table must be published as the last step.
-		m.resizeIdx.Store(0)
-		m.nextTable.Store(newTable)
+		m.publishNextTable(newTable)
 		// Copy the buckets.
 		m.transfer(table, newTable)
 	}
 
+	wokeWaiters := m.endResize(seq, newTable)
+	if wokeWaiters && hint == mapClearHint {
+		// Give the woken goroutines a chance to run. They need much longer
+		// to get back to their operations than this goroutine needs to
+		// start another clear, so without the yield a Clear loop keeps
+		// sending them back to sleep before they complete anything.
+		// Grows and shrinks can't follow each other that closely.
+		// The yield is skipped when nobody waited: it would only cost
+		// the caller its time slice.
+		runtime.Gosched()
+	}
+	return true
+}
+
+// endResize replaces the current table with newTable and ends the resize
+// started by the CAS from seq to seq+1, waking up all waiters. It reports
+// whether there were any.
+func (m *Map[K, V]) endResize(seq uint64, newTable *mapTable[K, V]) (wokeWaiters bool) {
 	// We're about to publish the new table, but before that
 	// we must wait for all helpers to finish.
 	for resizeHelpers(m.resizeCtl.Load()) != 0 {
@@ -873,9 +942,47 @@ func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) bool 
 	for !m.resizeCtl.CompareAndSwap(ctl, newCtl) {
 		runtime.Gosched()
 	}
+	wokeWaiters = m.resizeWaiters > 0
 	m.resizeCond.Broadcast()
 	m.resizeMu.Unlock()
-	return true
+	return wokeWaiters
+}
+
+// publishNextTable sets up the cooperative transfer to newTable and wakes up
+// the goroutines waiting in helpResize, so that they help with the transfer.
+func (m *Map[K, V]) publishNextTable(newTable *mapTable[K, V]) {
+	// Next table must be published as the last step.
+	m.resizeIdx.Store(0)
+	m.nextTable.Store(newTable)
+	m.resizeMu.Lock()
+	m.resizeCond.Broadcast()
+	m.resizeMu.Unlock()
+}
+
+// cancelResize ends the resize started by the CAS from seq to seq+1
+// without replacing the table, and wakes up all waiters.
+// It must be called before publishNextTable: helpers register only
+// once a next table is published, so a plain store can't overwrite
+// a helper count here.
+func (m *Map[K, V]) cancelResize(seq uint64) {
+	m.resizeMu.Lock()
+	m.resizeCtl.Store(resizeCtl(seq+2, 0))
+	m.resizeCond.Broadcast()
+	m.resizeMu.Unlock()
+}
+
+// waitForNextTable blocks until the resize with the given seq publishes its
+// next table or ends.
+func (m *Map[K, V]) waitForNextTable(seq uint64) {
+	m.resizeMu.Lock()
+	for resizeSeq(m.resizeCtl.Load()) == seq {
+		nextTable := m.nextTable.Load()
+		if nextTable != nil && nextTable != m.table.Load() {
+			break
+		}
+		m.waitOnResizeCond()
+	}
+	m.resizeMu.Unlock()
 }
 
 func (m *Map[K, V]) helpResize(seq uint64) {
@@ -884,9 +991,11 @@ func (m *Map[K, V]) helpResize(seq uint64) {
 		nextTable := m.nextTable.Load()
 		if resizeSeq(m.resizeCtl.Load()) == seq {
 			if nextTable == nil || nextTable == table {
-				// Carry on until the next table is set by the main
-				// resize goroutine or until the resize finishes.
-				runtime.Gosched()
+				// The main resize goroutine hasn't published the next table
+				// yet, or is about to finish. A clear never publishes one.
+				// Sleep instead of spinning: the next table may take long
+				// to allocate, and a clear takes as long as that.
+				m.waitForNextTable(seq)
 				continue
 			}
 			// The resize is still in-progress, so let's try registering
@@ -905,7 +1014,7 @@ func (m *Map[K, V]) helpResize(seq uint64) {
 					break
 				}
 			}
-			m.waitForResize()
+			m.waitForResize(seq)
 		}
 		break
 	}
@@ -1120,6 +1229,14 @@ func (m *Map[K, V]) AllRelaxed() iter.Seq2[K, V] {
 // deletions. It means that modifications on other entries in
 // the bucket will be blocked until f executes. Consider this when
 // the function includes long-running operations.
+//
+// f must not modify the map, including calls to [Map.Clear], or
+// iterate it with [Map.Range], [Map.All] or [ToPlainMap], and it
+// must not wait for another goroutine that does. Such calls may
+// wait for the locked bucket, directly or through a concurrent
+// resize that waits for it, and deadlock. Reads that don't lock
+// buckets, such as [Map.Load], [Map.RangeRelaxed], [Map.AllRelaxed]
+// and [Map.Size], are safe.
 func (m *Map[K, V]) DeleteMatching(f func(key K, value V) (delete, stop bool)) int {
 	var totalDeleted int
 	var anyBucketEmptied bool

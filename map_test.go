@@ -4,7 +4,9 @@ import (
 	"math"
 	"math/rand"
 	"runtime"
+	"runtime/debug"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1785,6 +1787,260 @@ func TestMapClearDuringGrowth(t *testing.T) {
 			t.Fatalf("run %d: %d of %d old entries left after Clear (target size %d, size %d when Clear was called)",
 				run, left, numOldEntries, target, size)
 		}
+	}
+}
+
+func TestMapStaleGrow(t *testing.T) {
+	tests := []struct {
+		name string
+		grow func(m *Map[int, int], table *MapTable[int, int]) bool
+	}{
+		// resize finds the table replaced before it starts a resize.
+		{"BeforeResizeStart", MapGrow[int, int]},
+		// The table is replaced right after that check, so resize finds
+		// it replaced only after it started a resize, and must cancel it.
+		{"AfterResizeStart", MapGrowSlow[int, int]},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			m := NewMap[int, int]()
+			// A writer finds the table over the grow threshold, but another
+			// goroutine grows it before the writer's grow.
+			table := MapCurrentTable(m)
+			MapGrow(m, table)
+			if !test.grow(m, table) {
+				t.Fatal("stale grow after a grow was not skipped")
+			}
+			// Checked first: a resize that was left running would block Clear.
+			if MapResizing(m) {
+				t.Fatal("map still resizing after a stale grow after a grow")
+			}
+			stats := m.Stats()
+			if stats.RootBuckets != 2*DefaultMinMapTableLen || stats.TotalGrowths != 1 {
+				t.Fatalf("stale grow after a grow: %d root buckets and %d growths, expected %d and 1",
+					stats.RootBuckets, stats.TotalGrowths, 2*DefaultMinMapTableLen)
+			}
+			// Same, but Clear replaces the table.
+			table = MapCurrentTable(m)
+			m.Clear()
+			if !test.grow(m, table) {
+				t.Fatal("stale grow after a clear was not skipped")
+			}
+			if MapResizing(m) {
+				t.Fatal("map still resizing after a stale grow after a clear")
+			}
+			stats = m.Stats()
+			if stats.RootBuckets != DefaultMinMapTableLen || stats.TotalGrowths != 1 {
+				t.Fatalf("stale grow after a clear: %d root buckets and %d growths, expected %d and 1",
+					stats.RootBuckets, stats.TotalGrowths, DefaultMinMapTableLen)
+			}
+			// A grow of the current table still grows it.
+			if !test.grow(m, MapCurrentTable(m)) {
+				t.Fatal("grow of the current table was not done")
+			}
+			stats = m.Stats()
+			if stats.RootBuckets != 2*DefaultMinMapTableLen || stats.TotalGrowths != 2 {
+				t.Fatalf("grow: %d root buckets and %d growths, expected %d and 2",
+					stats.RootBuckets, stats.TotalGrowths, 2*DefaultMinMapTableLen)
+			}
+			// Writers are not left waiting for a resize.
+			m.Store(1, 1)
+			if v, ok := m.Load(1); !ok || v != 1 {
+				t.Fatalf("value for 1 was not found or different: %v", v)
+			}
+		})
+	}
+}
+
+// waitForTestGoroutineToSleepIn waits until a goroutine started by the test
+// sleeps on a sync.Cond in the given Map method. It returns false if done is
+// closed first, which the goroutine must do when it finishes, or if neither
+// happens within a few seconds.
+//
+// It parses the runtime.Stack output: the "[sync.Cond.Wait" goroutine status,
+// and frames like "pkg.(*Map[...]).method(" and "pkg_test.TestName.func1(".
+// This format is the same in Go 1.24 to 1.26. If a new Go release changes it,
+// the tests that use this helper fail with "did not sleep" errors.
+func waitForTestGoroutineToSleepIn(t *testing.T, method string, done <-chan struct{}) bool {
+	buf := make([]byte, 1<<20)
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		n := runtime.Stack(buf, true)
+		if n == len(buf) {
+			// runtime.Stack silently cuts off the stacks that don't fit,
+			// and the goroutine may be among them. Retry with a larger buffer.
+			buf = make([]byte, 2*len(buf))
+			continue
+		}
+		stacks := string(buf[:n])
+		for _, g := range strings.Split(stacks, "\n\n") {
+			if strings.Contains(g, "[sync.Cond.Wait") &&
+				strings.Contains(g, ")."+method+"(") &&
+				strings.Contains(g, t.Name()+".func") {
+				return true
+			}
+		}
+		select {
+		case <-done:
+			return false
+		case <-time.After(time.Millisecond):
+		}
+	}
+	return false
+}
+
+func TestMapWriterSleepsWhileResizeHasNoNextTable(t *testing.T) {
+	m := NewMap[int, int]()
+	// Writers see this while a grow or shrink allocates the next table,
+	// and during a whole clear, which never publishes one.
+	seq := MapStartResize(m)
+	done := make(chan struct{})
+	go func() {
+		m.Store(1, 1)
+		close(done)
+	}()
+	slept := waitForTestGoroutineToSleepIn(t, "waitForNextTable", done)
+	MapEndResize(m, seq)
+	<-done
+	if !slept {
+		t.Fatal("writer did not sleep while the resize had no next table")
+	}
+	if v, ok := m.Load(1); !ok || v != 1 {
+		t.Fatalf("value for 1 was not found or different: %v", v)
+	}
+}
+
+func TestMapSleepingWriterHelpsWithTransfer(t *testing.T) {
+	const numEntries = 1000
+	m := NewMap[int, int]()
+	for i := range numEntries {
+		m.Store(i, i)
+	}
+	rootBuckets := m.Stats().RootBuckets
+	seq := MapStartResize(m)
+	done := make(chan struct{})
+	go func() {
+		m.Store(-1, -1)
+		close(done)
+	}()
+	if !waitForTestGoroutineToSleepIn(t, "waitForNextTable", done) {
+		MapEndResize(m, seq)
+		<-done
+		t.Fatal("writer did not sleep while the resize had no next table")
+	}
+	// Nothing else copies the entries, so the writer must wake up and copy
+	// them all. Then it sleeps until the resize ends.
+	MapPublishGrowTable(m)
+	helped := waitForTestGoroutineToSleepIn(t, "waitForResize", done)
+	MapEndResize(m, seq)
+	<-done
+	if !helped {
+		t.Fatal("writer did not wake up to help with the transfer")
+	}
+	if stats := m.Stats(); stats.RootBuckets != 2*rootBuckets {
+		t.Fatalf("%d root buckets, expected %d", stats.RootBuckets, 2*rootBuckets)
+	}
+	if size := m.Size(); size != numEntries+1 {
+		t.Fatalf("size of %d was expected, got: %d", numEntries+1, size)
+	}
+	for i := -1; i < numEntries; i++ {
+		if v, ok := m.Load(i); !ok || v != i {
+			t.Fatalf("value for %d was not found or different: %v", i, v)
+		}
+	}
+}
+
+func TestMapHelperDoesNotSleepThroughNextResize(t *testing.T) {
+	const numEntries = 1000
+	// The next resize must start before the woken writer stores its entry.
+	// The writer rarely wins that race, but an attempt where it does tests
+	// nothing, so it's repeated.
+	const maxAttempts = 20
+	for range maxAttempts {
+		m := NewMap[int, int]()
+		for i := range numEntries {
+			m.Store(i, i)
+		}
+		seq := MapStartResize(m)
+		done := make(chan struct{})
+		go func() {
+			m.Store(-1, -1)
+			close(done)
+		}()
+		if !waitForTestGoroutineToSleepIn(t, "waitForNextTable", done) {
+			MapEndResize(m, seq)
+			<-done
+			t.Fatal("writer did not sleep while the resize had no next table")
+		}
+		MapPublishGrowTable(m)
+		if !waitForTestGoroutineToSleepIn(t, "waitForResize", done) {
+			MapEndResize(m, seq)
+			<-done
+			t.Fatal("writer did not wake up to help with the transfer")
+		}
+		// End the resize and start the next one before the woken writer
+		// gets to check the resize state, like a Clear loop would.
+		MapEndResize(m, seq)
+		nextSeq := MapStartResize(m)
+		// The writer must not sleep until the next resize ends. Unless it
+		// stored the entry before the next resize started, it now waits
+		// for the next resize to publish its next table, to help with it.
+		slept := waitForTestGoroutineToSleepIn(t, "waitForNextTable", done)
+		finished := false
+		select {
+		case <-done:
+			finished = true
+		default:
+		}
+		MapEndResize(m, nextSeq)
+		<-done
+		if v, ok := m.Load(-1); !ok || v != -1 {
+			t.Fatalf("value for -1 was not found or different: %v", v)
+		}
+		if slept {
+			return
+		}
+		if !finished {
+			t.Fatal("writer slept through the next resize")
+		}
+	}
+	t.Fatalf("writer stored its entry before the next resize started in all %d attempts", maxAttempts)
+}
+
+func TestMapClearLoopDoesNotStarveWriters(t *testing.T) {
+	const maxClears = 100
+	// With a single P and no GC, the writer runs only when this goroutine
+	// lets it, so the outcome doesn't depend on timing.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	m := NewMap[int, int]()
+	seq := MapStartResize(m)
+	done := make(chan struct{})
+	go func() {
+		m.Store(1, 1)
+		close(done)
+	}()
+	if !waitForTestGoroutineToSleepIn(t, "waitForNextTable", done) {
+		MapEndResize(m, seq)
+		<-done
+		t.Fatal("writer did not sleep while the resize had no next table")
+	}
+	// Wake up the writer and clear the map in a loop before it gets to run,
+	// like a Clear loop does to the writers that ran into one of its clears.
+	// Clear must let the writer run, or the writer finds a clear in progress
+	// whenever it gets to run on its own, and goes back to sleep.
+	MapEndResize(m, seq)
+	stored := false
+	for i := 0; i < maxClears && !stored; i++ {
+		m.Clear()
+		select {
+		case <-done:
+			stored = true
+		default:
+		}
+	}
+	<-done
+	if !stored {
+		t.Fatalf("writer did not get to store its entry during %d clears", maxClears)
 	}
 }
 
