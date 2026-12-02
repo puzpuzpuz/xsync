@@ -4,6 +4,7 @@ import (
 	"math"
 	"math/rand"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -1996,6 +1997,44 @@ func TestMapHelperDoesNotSleepThroughNextResize(t *testing.T) {
 		}
 	}
 	t.Fatalf("writer stored its entry before the next resize started in all %d attempts", maxAttempts)
+}
+
+func TestMapClearLoopDoesNotStarveWriters(t *testing.T) {
+	const maxClears = 100
+	// With a single P and no GC, the writer runs only when this goroutine
+	// lets it, so the outcome doesn't depend on timing.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	m := NewMap[int, int]()
+	seq := MapStartResize(m)
+	done := make(chan struct{})
+	go func() {
+		m.Store(1, 1)
+		close(done)
+	}()
+	if !waitForTestGoroutineToSleepIn(t, "waitForNextTable", done) {
+		MapEndResize(m, seq)
+		<-done
+		t.Fatal("writer did not sleep while the resize had no next table")
+	}
+	// Wake up the writer and clear the map in a loop before it gets to run,
+	// like a Clear loop does to the writers that ran into one of its clears.
+	// Clear must let the writer run, or the writer finds a clear in progress
+	// whenever it gets to run on its own, and goes back to sleep.
+	MapEndResize(m, seq)
+	stored := false
+	for i := 0; i < maxClears && !stored; i++ {
+		m.Clear()
+		select {
+		case <-done:
+			stored = true
+		default:
+		}
+	}
+	<-done
+	if !stored {
+		t.Fatalf("writer did not get to store its entry during %d clears", maxClears)
+	}
 }
 
 func parallelSeqMapStorer(t *testing.T, m *Map[string, int], storeEach, numIters, numEntries int, cdone chan bool) {

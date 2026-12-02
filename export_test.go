@@ -96,7 +96,8 @@ func MapPublishGrowTable[K comparable, V any](m *Map[K, V]) {
 
 // MapEndResize ends a resize started with MapStartResize. If a next table was
 // published, it replaces the current table, so all entries must have been
-// copied to it.
+// copied to it. Unlike Clear, it doesn't yield to the goroutines it wakes up,
+// so the caller can start another resize before they run.
 func MapEndResize[K comparable, V any](m *Map[K, V], seq uint64) {
 	newTable := m.nextTable.Load()
 	if newTable == nil {

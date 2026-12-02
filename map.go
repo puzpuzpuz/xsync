@@ -120,6 +120,8 @@ type Map[K comparable, V any] struct {
 	// sleep forever. publishNextTable, cancelResize and endResize do that.
 	resizeMu   sync.Mutex
 	resizeCond sync.Cond
+	// number of goroutines sleeping on resizeCond; protected by resizeMu
+	resizeWaiters int
 	// transfer progress index for resize
 	resizeIdx   atomic.Int64
 	minTableLen int
@@ -804,9 +806,17 @@ func resizeCtl(seq uint64, helpers uint64) uint64 {
 func (m *Map[K, V]) waitForResize(seq uint64) {
 	m.resizeMu.Lock()
 	for resizeSeq(m.resizeCtl.Load()) == seq {
-		m.resizeCond.Wait()
+		m.waitOnResizeCond()
 	}
 	m.resizeMu.Unlock()
+}
+
+// waitOnResizeCond sleeps until the next Broadcast on resizeCond.
+// The caller must hold resizeMu.
+func (m *Map[K, V]) waitOnResizeCond() {
+	m.resizeWaiters++
+	m.resizeCond.Wait()
+	m.resizeWaiters--
 }
 
 // resize grows, shrinks or clears the current table, depending on hint.
@@ -895,13 +905,24 @@ func (m *Map[K, V]) resizeSlow(knownTable *mapTable[K, V], hint mapResizeHint) b
 		m.transfer(table, newTable)
 	}
 
-	m.endResize(seq, newTable)
+	wokeWaiters := m.endResize(seq, newTable)
+	if wokeWaiters && hint == mapClearHint {
+		// Give the woken goroutines a chance to run. They need much longer
+		// to get back to their operations than this goroutine needs to
+		// start another clear, so without the yield a Clear loop keeps
+		// sending them back to sleep before they complete anything.
+		// Grows and shrinks can't follow each other that closely.
+		// The yield is skipped when nobody waited: it would only cost
+		// the caller its time slice.
+		runtime.Gosched()
+	}
 	return true
 }
 
 // endResize replaces the current table with newTable and ends the resize
-// started by the CAS from seq to seq+1, waking up all waiters.
-func (m *Map[K, V]) endResize(seq uint64, newTable *mapTable[K, V]) {
+// started by the CAS from seq to seq+1, waking up all waiters. It reports
+// whether there were any.
+func (m *Map[K, V]) endResize(seq uint64, newTable *mapTable[K, V]) (wokeWaiters bool) {
 	// We're about to publish the new table, but before that
 	// we must wait for all helpers to finish.
 	for resizeHelpers(m.resizeCtl.Load()) != 0 {
@@ -919,8 +940,10 @@ func (m *Map[K, V]) endResize(seq uint64, newTable *mapTable[K, V]) {
 	for !m.resizeCtl.CompareAndSwap(ctl, newCtl) {
 		runtime.Gosched()
 	}
+	wokeWaiters = m.resizeWaiters > 0
 	m.resizeCond.Broadcast()
 	m.resizeMu.Unlock()
+	return wokeWaiters
 }
 
 // publishNextTable sets up the cooperative transfer to newTable and wakes up
@@ -955,7 +978,7 @@ func (m *Map[K, V]) waitForNextTable(seq uint64) {
 		if nextTable != nil && nextTable != m.table.Load() {
 			break
 		}
-		m.resizeCond.Wait()
+		m.waitOnResizeCond()
 	}
 	m.resizeMu.Unlock()
 }
