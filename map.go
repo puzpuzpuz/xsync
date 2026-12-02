@@ -796,9 +796,12 @@ func resizeCtl(seq uint64, helpers uint64) uint64 {
 	return (seq << 5) | (helpers & maxResizeHelpersLimit)
 }
 
-func (m *Map[K, V]) waitForResize() {
+// waitForResize blocks until the resize with the given seq ends. It doesn't
+// wait for the resizes that start after it: the caller retries its operation,
+// so it helps with those instead of sleeping through them.
+func (m *Map[K, V]) waitForResize(seq uint64) {
 	m.resizeMu.Lock()
-	for resizeSeq(m.resizeCtl.Load())&1 == 1 {
+	for resizeSeq(m.resizeCtl.Load()) == seq {
 		m.resizeCond.Wait()
 	}
 	m.resizeMu.Unlock()
@@ -978,7 +981,7 @@ func (m *Map[K, V]) helpResize(seq uint64) {
 					break
 				}
 			}
-			m.waitForResize()
+			m.waitForResize(seq)
 		}
 		break
 	}

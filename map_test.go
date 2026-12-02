@@ -1907,6 +1907,53 @@ func TestMapSleepingWriterHelpsWithTransfer(t *testing.T) {
 	}
 }
 
+func TestMapHelperDoesNotSleepThroughNextResize(t *testing.T) {
+	const numEntries = 1000
+	m := NewMap[int, int]()
+	for i := range numEntries {
+		m.Store(i, i)
+	}
+	seq := MapStartResize(m)
+	done := make(chan struct{})
+	go func() {
+		m.Store(-1, -1)
+		close(done)
+	}()
+	if !waitForTestGoroutineToSleepIn(t, "waitForNextTable") {
+		MapEndResize(m, seq)
+		<-done
+		t.Fatal("writer did not sleep while the resize had no next table")
+	}
+	MapPublishGrowTable(m)
+	if !waitForTestGoroutineToSleepIn(t, "waitForResize") {
+		MapEndResize(m, seq)
+		<-done
+		t.Fatal("writer did not wake up to help with the transfer")
+	}
+	// End the resize and start the next one before the woken writer
+	// gets to check the resize state, like a Clear loop would.
+	MapEndResize(m, seq)
+	nextSeq := MapStartResize(m)
+	// The writer must not sleep until the next resize ends. It either
+	// stored the entry before the next resize started, or it now waits
+	// for the next resize to publish its next table, to help with it.
+	slept := waitForTestGoroutineToSleepIn(t, "waitForNextTable")
+	finished := false
+	select {
+	case <-done:
+		finished = true
+	default:
+	}
+	MapEndResize(m, nextSeq)
+	<-done
+	if !slept && !finished {
+		t.Fatal("writer slept through the next resize")
+	}
+	if v, ok := m.Load(-1); !ok || v != -1 {
+		t.Fatalf("value for -1 was not found or different: %v", v)
+	}
+}
+
 func parallelSeqMapStorer(t *testing.T, m *Map[string, int], storeEach, numIters, numEntries int, cdone chan bool) {
 	for range numIters {
 		for j := range numEntries {
