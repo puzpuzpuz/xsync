@@ -840,7 +840,13 @@ func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) bool 
 			return true
 		}
 	}
-	// Slow path.
+	return m.resizeSlow(knownTable, hint)
+}
+
+// resizeSlow is the slow path of resize: it starts a resize and, unless the
+// grow or shrink turns out to be unneeded, does it. It doesn't depend on the
+// fast path checks of resize, because the table may change right after them.
+func (m *Map[K, V]) resizeSlow(knownTable *mapTable[K, V], hint mapResizeHint) bool {
 	seq := resizeSeq(m.resizeCtl.Load())
 	if seq&1 == 1 || !m.resizeCtl.CompareAndSwap(resizeCtl(seq, 0), resizeCtl(seq+1, 0)) {
 		m.helpResize(seq)
@@ -853,7 +859,7 @@ func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) bool 
 	case mapGrowHint:
 		if table != knownTable {
 			// Another resize replaced the table after the caller saw it
-			// as overloaded, and after the fast path check above.
+			// as overloaded, and after the fast path check in resize.
 			// Give up and let the caller check the new one.
 			m.cancelResize(seq)
 			return true

@@ -63,9 +63,16 @@ func MapCurrentTable[K comparable, V any](m *Map[K, V]) *MapTable[K, V] {
 }
 
 // MapGrow asks m to grow, like a writer that found table over the grow
-// threshold does.
-func MapGrow[K comparable, V any](m *Map[K, V], table *MapTable[K, V]) {
-	m.resize(table, mapGrowHint)
+// threshold does. It returns what resize returned.
+func MapGrow[K comparable, V any](m *Map[K, V], table *MapTable[K, V]) bool {
+	return m.resize(table, mapGrowHint)
+}
+
+// MapGrowSlow is MapGrow without the fast path checks of resize. With a table
+// that is no longer current, it acts like a MapGrow call that passed those
+// checks just before the table was replaced.
+func MapGrowSlow[K comparable, V any](m *Map[K, V], table *MapTable[K, V]) bool {
+	return m.resizeSlow(table, mapGrowHint)
 }
 
 // MapStartResize starts a resize of m like resize does, but doesn't allocate
