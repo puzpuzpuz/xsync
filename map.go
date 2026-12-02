@@ -120,13 +120,15 @@ type Map[K comparable, V any] struct {
 	// sleep forever. publishNextTable, cancelResize and endResize do that.
 	resizeMu   sync.Mutex
 	resizeCond sync.Cond
-	// number of goroutines sleeping on resizeCond; protected by resizeMu
-	resizeWaiters int
 	// transfer progress index for resize
 	resizeIdx   atomic.Int64
 	minTableLen int
 	growOnly    bool
 	intKey      bool
+	// number of goroutines sleeping on resizeCond; protected by resizeMu.
+	// It's an int32 placed after the bools to fit into the padding there,
+	// so that it doesn't make the struct larger.
+	resizeWaiters int32
 }
 
 type mapTable[K comparable, V any] struct {
