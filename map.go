@@ -517,7 +517,8 @@ func (m *Map[K, V]) LoadAndStore(key K, value V) (actual V, loaded bool) {
 // this when the function includes long-running operations.
 //
 // valueFn must not modify the map, including calls to [Map.Clear],
-// or iterate it with [Map.Range] or [Map.All]. Such calls may wait
+// or iterate it with [Map.Range], [Map.All] or [ToPlainMap], and it
+// must not wait for another goroutine that does. Such calls may wait
 // for the locked bucket, directly or through a concurrent resize
 // that waits for it, and deadlock. Reads that don't lock buckets,
 // such as [Map.Load], [Map.RangeRelaxed], [Map.AllRelaxed] and
@@ -565,7 +566,8 @@ func (m *Map[K, V]) LoadOrCompute(
 // this when the function includes long-running operations.
 //
 // valueFn must not modify the map, including calls to [Map.Clear],
-// or iterate it with [Map.Range] or [Map.All]. Such calls may wait
+// or iterate it with [Map.Range], [Map.All] or [ToPlainMap], and it
+// must not wait for another goroutine that does. Such calls may wait
 // for the locked bucket, directly or through a concurrent resize
 // that waits for it, and deadlock. Reads that don't lock buckets,
 // such as [Map.Load], [Map.RangeRelaxed], [Map.AllRelaxed] and
@@ -1198,11 +1200,12 @@ func (m *Map[K, V]) AllRelaxed() iter.Seq2[K, V] {
 // the function includes long-running operations.
 //
 // f must not modify the map, including calls to [Map.Clear], or
-// iterate it with [Map.Range] or [Map.All]. Such calls may wait
-// for the locked bucket, directly or through a concurrent resize
-// that waits for it, and deadlock. Reads that don't lock buckets,
-// such as [Map.Load], [Map.RangeRelaxed], [Map.AllRelaxed] and
-// [Map.Size], are safe.
+// iterate it with [Map.Range], [Map.All] or [ToPlainMap], and it
+// must not wait for another goroutine that does. Such calls may
+// wait for the locked bucket, directly or through a concurrent
+// resize that waits for it, and deadlock. Reads that don't lock
+// buckets, such as [Map.Load], [Map.RangeRelaxed], [Map.AllRelaxed]
+// and [Map.Size], are safe.
 func (m *Map[K, V]) DeleteMatching(f func(key K, value V) (delete, stop bool)) int {
 	var totalDeleted int
 	var anyBucketEmptied bool

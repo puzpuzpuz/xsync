@@ -69,8 +69,8 @@ func MapGrow[K comparable, V any](m *Map[K, V], table *MapTable[K, V]) {
 }
 
 // MapStartResize starts a resize of m like resize does, but doesn't allocate
-// or publish a next table. Pass the returned seq to the functions below to
-// continue or end the resize. m must not be resizing.
+// or publish a next table. Pass the returned seq to MapEndResize to end the
+// resize. m must not be resizing.
 func MapStartResize[K comparable, V any](m *Map[K, V]) (seq uint64) {
 	seq = resizeSeq(m.resizeCtl.Load())
 	if seq&1 == 1 || !m.resizeCtl.CompareAndSwap(resizeCtl(seq, 0), resizeCtl(seq+1, 0)) {
