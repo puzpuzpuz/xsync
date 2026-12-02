@@ -113,9 +113,12 @@ type Map[K comparable, V any] struct {
 	// the current number of resize helpers (lower 5 bits);
 	// odd values of resize sequence mean in-progress resize
 	resizeCtl atomic.Uint64
-	// only used along with resizeCond
-	resizeMu sync.Mutex
-	// used to wake up resize waiters (concurrent writes)
+	// resizeMu and resizeCond let goroutines sleep until a resize publishes
+	// nextTable (waitForNextTable) or ends (waitForResize). Any change that can
+	// end such a wait (publishing nextTable, or moving resizeCtl to the next
+	// seq) must be followed by a Broadcast with resizeMu held, or waiters may
+	// sleep forever. publishNextTable, cancelResize and endResize do that.
+	resizeMu   sync.Mutex
 	resizeCond sync.Cond
 	// transfer progress index for resize
 	resizeIdx   atomic.Int64
@@ -881,6 +884,13 @@ func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) bool 
 		m.transfer(table, newTable)
 	}
 
+	m.endResize(seq, newTable)
+	return true
+}
+
+// endResize replaces the current table with newTable and ends the resize
+// started by the CAS from seq to seq+1, waking up all waiters.
+func (m *Map[K, V]) endResize(seq uint64, newTable *mapTable[K, V]) {
 	// We're about to publish the new table, but before that
 	// we must wait for all helpers to finish.
 	for resizeHelpers(m.resizeCtl.Load()) != 0 {
@@ -900,7 +910,6 @@ func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) bool 
 	}
 	m.resizeCond.Broadcast()
 	m.resizeMu.Unlock()
-	return true
 }
 
 // publishNextTable sets up the cooperative transfer to newTable and wakes up

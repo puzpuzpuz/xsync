@@ -1,7 +1,5 @@
 package xsync
 
-import "runtime"
-
 const (
 	EntriesPerMapBucket           = entriesPerMapBucket
 	MapLoadFactor                 = mapLoadFactor
@@ -75,7 +73,7 @@ func MapGrow[K comparable, V any](m *Map[K, V], table *MapTable[K, V]) {
 // continue or end the resize. m must not be resizing.
 func MapStartResize[K comparable, V any](m *Map[K, V]) (seq uint64) {
 	seq = resizeSeq(m.resizeCtl.Load())
-	if !m.resizeCtl.CompareAndSwap(resizeCtl(seq, 0), resizeCtl(seq+1, 0)) {
+	if seq&1 == 1 || !m.resizeCtl.CompareAndSwap(resizeCtl(seq, 0), resizeCtl(seq+1, 0)) {
 		panic("map is resizing")
 	}
 	return seq
@@ -93,19 +91,9 @@ func MapPublishGrowTable[K comparable, V any](m *Map[K, V]) {
 // published, it replaces the current table, so all entries must have been
 // copied to it.
 func MapEndResize[K comparable, V any](m *Map[K, V], seq uint64) {
-	for resizeHelpers(m.resizeCtl.Load()) != 0 {
-		runtime.Gosched()
+	newTable := m.nextTable.Load()
+	if newTable == nil {
+		newTable = m.table.Load()
 	}
-	if nextTable := m.nextTable.Load(); nextTable != nil {
-		m.table.Store(nextTable)
-		m.nextTable.Store(nil)
-	}
-	// Same as the end of resize: a helper may register after the wait
-	// above, so wait for it to back off instead of overwriting resizeCtl.
-	m.resizeMu.Lock()
-	for !m.resizeCtl.CompareAndSwap(resizeCtl(seq+1, 0), resizeCtl(seq+2, 0)) {
-		runtime.Gosched()
-	}
-	m.resizeCond.Broadcast()
-	m.resizeMu.Unlock()
+	m.endResize(seq, newTable)
 }
