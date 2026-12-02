@@ -28,7 +28,22 @@ import (
 
 Minimal required Golang version is 1.24.
 
-*Note for pre-v4 users*: the main change between v3 and v4 is removal of non-generic data structures and some improvements in `Map` API. The old `*Of` types are kept as type aliases for the renamed data structures to simplify the migration, e.g. `MapOf` is an alias for `Map`. While the API has some breaking changes, the migration should be trivial.
+*Note for pre-v4 users*: the main change between v3 and v4 is removal of non-generic data structures and some improvements in `Map` API. The old `*Of` types are kept as type aliases for the renamed data structures to simplify the migration, e.g. `MapOf` is an alias for `Map`. While the API has some breaking changes, the migration should be trivial:
+
+| v3 | v4 |
+| --- | --- |
+| `NewMapOf[K, V]()` | `NewMap[K, V]()` |
+| `NewMap()` (`string` keys, `interface{}` values) | `NewMap[string, any]()` |
+| `NewMapOfPresized[K, V](n)` | `NewMap[K, V](WithPresize(n))` |
+| `NewMapOfWithHasher[K, V](hasher)` | removed; the built-in hash function is always used |
+| `ToPlainMapOf(m)` | `ToPlainMap(m)` |
+| `m.Compute(key, func(oldValue V, loaded bool) (newValue V, delete bool))` | `m.Compute(key, func(oldValue V, loaded bool) (newValue V, op ComputeOp))`; return `UpdateOp` instead of `false` and `DeleteOp` instead of `true` |
+| `m.LoadOrCompute(key, func() V)` | `m.LoadOrCompute(key, func() (newValue V, cancel bool))` |
+| `m.LoadOrTryCompute(key, valueFn)` | `m.LoadOrCompute(key, valueFn)` |
+| `NewMPMCQueueOf[T](n)`, `NewSPSCQueueOf[T](n)` | `NewMPMCQueue[T](n)`, `NewSPSCQueue[T](n)` |
+| blocking `q.Enqueue(item)` and `q.Dequeue()` of `MPMCQueue` | removed; call `q.TryEnqueue(item)` and `q.TryDequeue()` in a loop |
+
+All data structures must be created with their `New*` functions and must not be copied after first use. Apart from `RBMutex`, their zero values are not usable: calling a method on, say, a zero `Map` or `Counter` panics.
 
 ### Counter
 
@@ -39,6 +54,8 @@ c := xsync.NewCounter()
 // increment and decrement the counter
 c.Inc()
 c.Dec()
+// add an arbitrary delta
+c.Add(10)
 // read the current value
 v := c.Value()
 ```
@@ -55,6 +72,29 @@ m.Store("foo", "bar")
 v, ok := m.Load("foo")
 s := m.Size()
 ```
+
+Unlike `sync.Map`, a `Map` must be created with `NewMap` since its zero value is not usable. Other than that, `Swap` of `sync.Map` is named `LoadAndStore` here, while `CompareAndSwap` and `CompareAndDelete` are covered by `Compute`.
+
+`Compute` runs an atomic read-modify-write operation on the value for a key. The function passed to it returns `UpdateOp`, `DeleteOp` or `CancelOp` to tell what to do with the entry:
+
+```go
+m := xsync.NewMap[string, int]()
+// increment the counter stored under the key;
+// oldValue is zero if the key is not present
+m.Compute("foo", func(oldValue int, loaded bool) (newValue int, op xsync.ComputeOp) {
+	return oldValue + 1, xsync.UpdateOp
+})
+```
+
+`LoadOrCompute` returns the value for a key, computing and storing it first if the key is missing. The function is called at most once, even if multiple goroutines request the same missing key at once:
+
+```go
+v, loaded := m.LoadOrCompute("bar", func() (newValue int, cancel bool) {
+	return 42, false
+})
+```
+
+The functions passed to `Compute`, `LoadOrCompute` and `DeleteMatching` are called while a part of the map is locked. They must be short, and they must not modify or iterate the same map, as that leads to a deadlock.
 
 `Map` uses a modified version of Cache-Line Hash Table (CLHT) data structure: https://github.com/LPD-EPFL/CLHT
 
@@ -97,11 +137,13 @@ A `UMPSCQueue` is an unbounded multi-producer single-consumer concurrent queue. 
 q := xsync.NewUMPSCQueue[string]()
 // producer inserts an item into the queue; doesn't block
 // safe to invoke from multiple goroutines
-inserted := q.Enqueue("bar")
-// consumer obtains an item from the queue
+q.Enqueue("bar")
+// consumer obtains an item from the queue; blocks if the queue is empty
 // must be called from a single goroutine
 item := q.Dequeue() // string
 ```
+
+`Dequeue` can't be interrupted: there is no way to close the queue. To stop the consumer goroutine, enqueue a special item that tells it to exit.
 
 `UMPSCQueue` is meant to serve as a replacement for a channel. However, crucially, it has infinite capacity. This is a very bad idea in many cases as it means that it never exhibits backpressure. In other words, if nothing is consuming elements from the queue, it will eventually consume all available memory and crash the process. However, there are also cases where this is desired behavior as it means the queue will dynamically allocate more memory to store temporary bursts, allowing producers to never block while the consumer catches up.
 
@@ -142,7 +184,7 @@ inserted := q.TryEnqueue("bar")
 item, ok := q.TryDequeue() // string
 ```
 
-The queue is based on the algorithm from the [MPMCQueue](https://github.com/rigtorp/MPMCQueue) C++ library which in its turn references D.Vyukov's [MPMC queue](https://www.1024cores.net/home/lock-free-algorithms/queues/bounded-mpmc-queue). According to the following [classification](https://www.1024cores.net/home/lock-free-algorithms/queues), the queue is array-based, fails on overflow, provides causal FIFO, has blocking producers and consumers.
+The queue is based on the algorithm from the [MPMCQueue](https://github.com/rigtorp/MPMCQueue) C++ library which in its turn references D.Vyukov's [MPMC queue](https://www.1024cores.net/home/lock-free-algorithms/queues/bounded-mpmc-queue). According to the following [classification](https://www.1024cores.net/home/lock-free-algorithms/queues), the queue is array-based, fails on overflow, provides causal FIFO, has blocking producers and consumers (in terms of the forward progress guarantees; the queue methods themselves never block).
 
 The idea of the algorithm is to allow parallelism for concurrent producers and consumers by introducing the notion of tickets, i.e. values of two counters, one per producers/consumers. An atomic increment of one of those counters is the only noticeable contention point in queue operations. The rest of the operation avoids contention on writes thanks to the turn-based read/write access for each of the queue items.
 
@@ -151,6 +193,14 @@ In essence, `MPMCQueue` is a specialized queue for scenarios where there are mul
 To get the optimal performance, you may want to set the queue size to be large enough, say, an order of magnitude greater than the number of producers/consumers, to allow producers and consumers to progress with their queue operations in parallel most of the time.
 
 Other than that, make sure to implement proper back-off strategy to handle failed optimistic operation attempts. The most basic back-off would be calling `runtime.Gosched()`.
+
+Notice that an attempt may fail not only because the queue is full or empty, but also because of a race with a concurrent operation. This means that a failed `TryEnqueue` call alone doesn't tell that the queue is full, so the call should be retried:
+
+```go
+for !q.TryEnqueue("bar") {
+	runtime.Gosched()
+}
+```
 
 ### RBMutex
 
@@ -166,6 +216,8 @@ mu.RUnlock(t)
 mu.Lock()
 mu.Unlock()
 ```
+
+Make sure to create the mutex with `NewRBMutex`: the zero value is a valid mutex, but its readers never take the fast path, so it's slower than `sync.RWMutex`. A reader token may be `nil`; pass it to `RUnlock` anyway.
 
 `RBMutex` is based on a modified version of BRAVO (Biased Locking for Reader-Writer Locks) algorithm: https://arxiv.org/pdf/1810.01553.pdf
 

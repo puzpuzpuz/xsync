@@ -13,7 +13,10 @@ const nslowdown = 7
 // pool for reader tokens
 var rtokenPool sync.Pool
 
-// RToken is a reader lock token.
+// RToken is a reader lock token. It is returned by [RBMutex.RLock]
+// and [RBMutex.TryRLock] and must be passed to exactly one
+// [RBMutex.RUnlock] call. A nil token is valid: it is returned
+// when the lock is acquired on the slow path.
 type RToken struct {
 	slot uint32
 	// Padding to prevent false sharing.
@@ -21,10 +24,17 @@ type RToken struct {
 }
 
 // A RBMutex is a reader biased reader/writer mutual exclusion lock.
-// The lock can be held by an many readers or a single writer.
-// The zero value for a RBMutex is an unlocked mutex.
+// The lock can be held by many readers or a single writer.
 //
-// A RBMutex must not be copied after first use.
+// RBMutex instances should be created with NewRBMutex function.
+// The zero value for a RBMutex is an unlocked mutex as well, but
+// its readers never take the fast path, so it is slower than
+// a sync.RWMutex. A RBMutex must not be copied after first use.
+//
+// RLock returns a token that must be passed to RUnlock:
+//
+//	t := mu.RLock()
+//	defer mu.RUnlock(t)
 //
 // RBMutex is based on a modified version of BRAVO
 // (Biased Locking for Reader-Writer Locks) algorithm:
@@ -66,7 +76,8 @@ func NewRBMutex() *RBMutex {
 
 // TryRLock tries to lock m for reading without blocking.
 // When TryRLock succeeds, it returns true and a reader token.
-// In case of a failure, a false is returned.
+// In case of a failure, a false is returned. Check the returned
+// bool, not the token: the token of a successful call may be nil.
 func (mu *RBMutex) TryRLock() (bool, *RToken) {
 	if t := mu.fastRlock(); t != nil {
 		return true, t
@@ -82,7 +93,8 @@ func (mu *RBMutex) TryRLock() (bool, *RToken) {
 }
 
 // RLock locks m for reading and returns a reader token. The
-// token must be used in the later RUnlock call.
+// token must be used in the later RUnlock call. The token may
+// be nil: pass it to RUnlock anyway.
 //
 // Should not be used for recursive read locking; a blocked Lock
 // call excludes new readers from acquiring the lock.
