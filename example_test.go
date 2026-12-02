@@ -3,11 +3,32 @@ package xsync_test
 import (
 	"errors"
 	"fmt"
+	"regexp"
+	"runtime"
+	"sync"
+	"sync/atomic"
 
 	"github.com/puzpuzpuz/xsync/v4"
 )
 
-func ExampleMapOf_Compute() {
+func ExampleNewMap() {
+	// A Map must be created with NewMap: the zero value is not usable.
+	m := xsync.NewMap[string, int]()
+	m.Store("foo", 1)
+	v, ok := m.Load("foo")
+	fmt.Println(v, ok)
+
+	// Options are passed to NewMap. This map has enough capacity
+	// to hold 10,000 entries without growing.
+	presized := xsync.NewMap[string, int](xsync.WithPresize(10_000))
+	fmt.Println(presized.Size())
+
+	// Output:
+	// 1 true
+	// 0
+}
+
+func ExampleMap_Compute() {
 	counts := xsync.NewMap[int, int]()
 
 	// Store a new value.
@@ -48,7 +69,7 @@ func ExampleMapOf_Compute() {
 	// v: 84, ok: true, oldVal: 84
 	fmt.Printf("v: %v, ok: %v, oldVal: %v\n", v, ok, oldVal)
 
-	// Delete an existing value.
+	// Delete an existing value. The deleted value is returned.
 	v, ok = counts.Compute(42, func(oldValue int, loaded bool) (newValue int, op xsync.ComputeOp) {
 		// loaded is true here.
 		op = xsync.DeleteOp
@@ -60,15 +81,56 @@ func ExampleMapOf_Compute() {
 	// Propagate an error from the compute function to the outer scope.
 	var err error
 	v, ok = counts.Compute(42, func(oldValue int, loaded bool) (newValue int, op xsync.ComputeOp) {
-		if oldValue == 42 {
+		if !loaded {
 			err = errors.New("something went wrong")
 			return 0, xsync.CancelOp // no need to create a key/value pair
 		}
-		newValue = 0
+		newValue = oldValue + 1
 		op = xsync.UpdateOp
 		return
 	})
-	fmt.Printf("err: %v\n", err)
+	// v: 0, ok: false, err: something went wrong
+	fmt.Printf("v: %v, ok: %v, err: %v\n", v, ok, err)
+
+	// Output:
+	// v: 42, ok: true
+	// v: 84, ok: true
+	// v: 84, ok: true, oldVal: 84
+	// v: 84, ok: false
+	// v: 0, ok: false, err: something went wrong
+}
+
+func ExampleMap_LoadOrCompute() {
+	cache := xsync.NewMap[string, *regexp.Regexp]()
+
+	// compile returns the compiled pattern from the cache, compiling
+	// and storing it first if it's not there yet. If multiple
+	// goroutines ask for the same new valid pattern at once, it is
+	// compiled only once. An invalid pattern is not stored, so each
+	// of the goroutines compiles it and gets the error.
+	compile := func(pattern string) (*regexp.Regexp, error) {
+		var err error
+		re, _ := cache.LoadOrCompute(pattern, func() (newValue *regexp.Regexp, cancel bool) {
+			newValue, err = regexp.Compile(pattern)
+			// Don't store anything if the pattern is invalid.
+			return newValue, err != nil
+		})
+		return re, err
+	}
+
+	re1, err := compile("^a+$")
+	fmt.Println(re1.MatchString("aaa"), err)
+
+	re2, _ := compile("^a+$")
+	fmt.Println(re1 == re2)
+
+	_, err = compile("a(b")
+	fmt.Println(err != nil, cache.Size())
+
+	// Output:
+	// true <nil>
+	// true
+	// true 1
 }
 
 func ExampleMap_DeleteMatching() {
@@ -109,6 +171,23 @@ func ExampleMap_Range() {
 	// sum: 60
 }
 
+func ExampleMap_All() {
+	m := xsync.NewMap[string, int]()
+	m.Store("alice", 10)
+	m.Store("bob", 20)
+	m.Store("carol", 30)
+
+	// All is Range in the form of an iterator.
+	sum := 0
+	for _, value := range m.All() {
+		sum += value
+	}
+	fmt.Printf("sum: %d\n", sum)
+
+	// Output:
+	// sum: 60
+}
+
 func ExampleMap_RangeRelaxed() {
 	m := xsync.NewMap[string, int]()
 	m.Store("alice", 10)
@@ -128,4 +207,183 @@ func ExampleMap_RangeRelaxed() {
 
 	// Output:
 	// sum: 60
+}
+
+func ExampleCounter() {
+	// A Counter must be created with NewCounter: the zero value
+	// is not usable.
+	c := xsync.NewCounter()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 1000; j++ {
+				c.Inc()
+			}
+		}()
+	}
+	wg.Wait()
+
+	fmt.Println(c.Value())
+
+	// Output:
+	// 8000
+}
+
+func ExampleRBMutex() {
+	mu := xsync.NewRBMutex()
+	config := map[string]string{"mode": "fast"}
+
+	// A reader gets a token from RLock and passes it to RUnlock.
+	// The token may be nil, which is fine.
+	read := func(key string) string {
+		t := mu.RLock()
+		defer mu.RUnlock(t)
+		return config[key]
+	}
+	// A writer uses the mutex the same way as sync.RWMutex.
+	write := func(key, value string) {
+		mu.Lock()
+		defer mu.Unlock()
+		config[key] = value
+	}
+
+	fmt.Println(read("mode"))
+	write("mode", "safe")
+	fmt.Println(read("mode"))
+
+	// Output:
+	// fast
+	// safe
+}
+
+func ExampleMPMCQueue() {
+	const (
+		producers        = 4
+		consumers        = 2
+		itemsPerProducer = 100
+	)
+	q := xsync.NewMPMCQueue[int](64)
+
+	var wg sync.WaitGroup
+	for p := 0; p < producers; p++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 1; i <= itemsPerProducer; i++ {
+				// A failed TryEnqueue means that the queue is full or
+				// that the call ran into a concurrent operation, so
+				// it is retried after a back-off.
+				for !q.TryEnqueue(i) {
+					runtime.Gosched()
+				}
+			}
+		}()
+	}
+
+	var received, sum atomic.Int64
+	for c := 0; c < consumers; c++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for received.Load() < producers*itemsPerProducer {
+				// Likewise, a failed TryDequeue means that the queue
+				// is empty or that the call ran into a concurrent
+				// operation.
+				item, ok := q.TryDequeue()
+				if !ok {
+					runtime.Gosched()
+					continue
+				}
+				sum.Add(int64(item))
+				received.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	fmt.Println(sum.Load())
+
+	// Output:
+	// 20200
+}
+
+func ExampleSPSCQueue() {
+	q := xsync.NewSPSCQueue[int](16)
+
+	// The only consumer goroutine.
+	done := make(chan int)
+	go func() {
+		sum := 0
+		for n := 0; n < 100; {
+			item, ok := q.TryDequeue()
+			if !ok {
+				// The queue is empty. Back off and retry.
+				runtime.Gosched()
+				continue
+			}
+			sum += item
+			n++
+		}
+		done <- sum
+	}()
+
+	// The only producer goroutine.
+	for i := 1; i <= 100; i++ {
+		for !q.TryEnqueue(i) {
+			// The queue is full. Back off and retry.
+			runtime.Gosched()
+		}
+	}
+
+	fmt.Println(<-done)
+
+	// Output:
+	// 5050
+}
+
+func ExampleUMPSCQueue() {
+	// Dequeue blocks while the queue is empty and can't be interrupted,
+	// so the consumer is stopped with a special message.
+	type message struct {
+		value int
+		stop  bool
+	}
+	q := xsync.NewUMPSCQueue[message]()
+
+	// The only consumer goroutine.
+	done := make(chan int)
+	go func() {
+		sum := 0
+		for {
+			m := q.Dequeue()
+			if m.stop {
+				done <- sum
+				return
+			}
+			sum += m.value
+		}
+	}()
+
+	// Any number of producer goroutines. Enqueue never blocks.
+	var wg sync.WaitGroup
+	for p := 0; p < 4; p++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 1; i <= 100; i++ {
+				q.Enqueue(message{value: i})
+			}
+		}()
+	}
+	wg.Wait()
+
+	// All producers are done, so this is the last message.
+	q.Enqueue(message{stop: true})
+	fmt.Println(<-done)
+
+	// Output:
+	// 20200
 }

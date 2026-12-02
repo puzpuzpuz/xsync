@@ -55,6 +55,9 @@ const (
 	mapClearHint  mapResizeHint = 2
 )
 
+// ComputeOp is returned by the function passed to [Map.Compute] and
+// tells what to do with the entry: update it ([UpdateOp]), delete it
+// ([DeleteOp]) or leave it as it is ([CancelOp]).
 type ComputeOp int
 
 const (
@@ -87,7 +90,29 @@ type MapOf[K comparable, V any] = Map[K, V]
 // coordination. It follows the interface of sync.Map with
 // a number of valuable extensions like Compute or Size.
 //
-// A Map must not be copied after first use.
+// Map instances must be created with NewMap function. Unlike with
+// sync.Map, the zero value is not usable: calling a method on it
+// panics. A Map must not be copied after first use.
+//
+// Like a built-in map, Map stores copies of the values passed to it
+// and returns copies of the stored values. To modify a stored value
+// atomically, use Compute. If V is a pointer, a slice or a map,
+// access to the data it refers to is not synchronized by the Map.
+//
+// Apart from the methods of sync.Map, the main methods are:
+//   - Compute atomically updates, deletes or inspects the value for
+//     a key. It replaces CompareAndSwap and CompareAndDelete methods
+//     of sync.Map.
+//   - LoadAndStore replaces Swap of sync.Map. Unlike Swap, it
+//     returns the given value, and not nil, if the key is missing.
+//   - LoadOrCompute returns the value for a key, computing and
+//     storing it first if the key is missing. If multiple goroutines
+//     ask for the same missing key at once, then as soon as one of
+//     them stores a value, the rest get it without computing it.
+//   - DeleteMatching deletes the entries selected by a function.
+//   - Range and All iterate over the map. RangeRelaxed and
+//     AllRelaxed are faster, but may visit a key more than once.
+//   - Size returns the number of entries.
 //
 // Map uses a modified version of Cache-Line Hash Table (CLHT)
 // data structure: https://github.com/LPD-EPFL/CLHT
@@ -179,7 +204,9 @@ type entry[K comparable, V any] struct {
 	value V
 }
 
-// MapConfig defines configurable Map options.
+// MapConfig defines configurable Map options. It is set up with
+// the option functions passed to [NewMap], such as [WithPresize]
+// or [WithGrowOnly].
 type MapConfig struct {
 	sizeHint int
 	growOnly bool
@@ -220,7 +247,11 @@ func NewMapOf[K comparable, V any](options ...func(*MapConfig)) *Map[K, V] {
 }
 
 // NewMap creates a new Map instance configured with the given
-// options.
+// options. The available options are [WithPresize] and
+// [WithGrowOnly]:
+//
+//	m := xsync.NewMap[string, int]()
+//	presized := xsync.NewMap[string, int](xsync.WithPresize(10_000))
 func NewMap[K comparable, V any](options ...func(*MapConfig)) *Map[K, V] {
 	c := &MapConfig{
 		sizeHint: defaultMinMapTableLen * entriesPerMapBucket,
@@ -495,7 +526,12 @@ func (m *Map[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
 // while setting the new value for the key.
 // It stores the new value and returns the existing one, if present.
 // The loaded result is true if the existing value was loaded,
-// false otherwise.
+// false otherwise. If there was no existing value, actual is
+// the given value.
+//
+// This method replaces Swap of sync.Map with one difference: for
+// a missing key, Swap returns nil, while LoadAndStore returns the
+// given value. Check loaded to tell if there was an existing value.
 func (m *Map[K, V]) LoadAndStore(key K, value V) (actual V, loaded bool) {
 	return m.doCompute(
 		key,
@@ -515,10 +551,39 @@ func (m *Map[K, V]) LoadAndStore(key K, value V) (actual V, loaded bool) {
 // cancel value, the computation is cancelled and the zero value
 // for type V is returned.
 //
+// valueFn is called at most once per LoadOrCompute call, and only
+// if the key is not present.
+//
+// If multiple goroutines call LoadOrCompute for the same missing
+// key at once, their functions are called one after another. As
+// soon as one of them stores a value, the remaining calls return
+// it without calling their functions. If a function cancels the
+// computation, nothing is stored, so the next one is called.
+//
+// A concurrent [Map.Clear] is an exception. Clear doesn't wait for
+// a valueFn that is already running, so a LoadOrCompute call made
+// after the Clear may run its function at the same time.
+//
+// To return an error from valueFn, assign it to a variable declared
+// outside of the function and cancel the computation:
+//
+//	var err error
+//	re, _ := m.LoadOrCompute(pattern, func() (*regexp.Regexp, bool) {
+//		var re *regexp.Regexp
+//		re, err = regexp.Compile(pattern)
+//		return re, err != nil
+//	})
+//	if err != nil {
+//		return err // nothing was stored
+//	}
+//
 // This call locks a hash table bucket while the compute function
 // is executed. It means that modifications on other entries in
 // the bucket will be blocked until the valueFn executes. Consider
-// this when the function includes long-running operations.
+// this when the function includes long-running operations. For
+// such operations, store a placeholder that is cheap to create,
+// like a pointer to a struct with a sync.Once and the result,
+// and run the operation after LoadOrCompute returns.
 //
 // valueFn must not modify the map, including calls to [Map.Clear],
 // or iterate it with [Map.Range], [Map.All] or [ToPlainMap], and it
@@ -561,8 +626,27 @@ func (m *Map[K, V]) LoadOrCompute(
 // updating the map every time. The ok result indicates
 // whether the entry is present in the map after the compute
 // operation. The actual result contains the value of the map
-// if a corresponding entry is present, or the zero value
-// otherwise. See the example for a few use cases.
+// if a corresponding entry is present. Otherwise, it contains
+// the value deleted by this call or, if there was nothing to
+// delete, the zero value. valueFn is called exactly once.
+//
+// For example, the following call increments a counter stored
+// under the key, starting from zero if the key is not present:
+//
+//	m.Compute(key, func(oldValue int, loaded bool) (int, xsync.ComputeOp) {
+//		return oldValue + 1, xsync.UpdateOp
+//	})
+//
+// And this one is a compare-and-swap that never creates an entry:
+//
+//	swapped := false
+//	m.Compute(key, func(oldValue State, loaded bool) (State, xsync.ComputeOp) {
+//		if !loaded || oldValue != from {
+//			return oldValue, xsync.CancelOp
+//		}
+//		swapped = true
+//		return to, xsync.UpdateOp
+//	})
 //
 // This call locks a hash table bucket while the compute function
 // is executed. It means that modifications on other entries in
@@ -1102,10 +1186,15 @@ func transferBucketUnsafe[K comparable, V any](
 // It is safe to modify the map while iterating it, including entry
 // creation, modification and deletion. However, the concurrent
 // modification rule apply, i.e. the changes may be not reflected
-// in the subsequently iterated entries.
+// in the subsequently iterated entries. The map may be modified
+// from f as well: f is called with no locks held.
+//
+// To delete the entries that match a condition, consider using
+// [Map.DeleteMatching], which checks and deletes each entry
+// atomically.
 //
 // For a faster, lock-free alternative with relaxed consistency
-// guarantees, see [RangeRelaxed].
+// guarantees, see [Map.RangeRelaxed].
 func (m *Map[K, V]) Range(f func(key K, value V) bool) {
 	// Pre-allocate array big enough to fit entries for most hash tables.
 	bentries := make([]*entry[K, V], 0, 16*entriesPerMapBucket)
@@ -1141,12 +1230,12 @@ func (m *Map[K, V]) Range(f func(key K, value V) bool) {
 	}
 }
 
-// All is similar to [Range], but returns an [iter.Seq2], so is compatible with
-// Go 1.23+ iterators. All of the same caveats and behaviour from [Range] apply
+// All is similar to [Map.Range], but returns an [iter.Seq2], so is compatible with
+// Go 1.23+ iterators. All of the same caveats and behaviour from [Map.Range] apply
 // to All.
 //
 // For a faster, lock-free alternative with relaxed consistency
-// guarantees, see [AllRelaxed].
+// guarantees, see [Map.AllRelaxed].
 func (m *Map[K, V]) All() iter.Seq2[K, V] {
 	return m.Range
 }
@@ -1154,7 +1243,7 @@ func (m *Map[K, V]) All() iter.Seq2[K, V] {
 // RangeRelaxed calls f sequentially for each key and value present
 // in the map. If f returns false, range stops the iteration.
 //
-// RangeRelaxed is a faster, lock-free alternative to [Range]. Unlike
+// RangeRelaxed is a faster, lock-free alternative to [Map.Range]. Unlike
 // Range, it does not acquire bucket locks and does not allocate memory
 // for entry snapshots. Instead, it reads entries directly using atomic
 // loads.
@@ -1162,7 +1251,7 @@ func (m *Map[K, V]) All() iter.Seq2[K, V] {
 // RangeRelaxed does not necessarily correspond to any consistent
 // snapshot of the Map's contents: if the value for any key is stored
 // or deleted concurrently, RangeRelaxed may reflect any mapping for
-// that key from any point during the RangeRelaxed call. Unlike [Range],
+// that key from any point during the RangeRelaxed call. Unlike [Map.Range],
 // the same key may be visited more than once if it is concurrently
 // deleted and re-inserted during the iteration.
 //
@@ -1172,7 +1261,7 @@ func (m *Map[K, V]) All() iter.Seq2[K, V] {
 // in the subsequently iterated entries.
 //
 // For stronger consistency guarantees where each key is visited at
-// most once, see [Range].
+// most once, see [Map.Range].
 func (m *Map[K, V]) RangeRelaxed(f func(key K, value V) bool) {
 	table := m.table.Load()
 	for i := range table.buckets {
@@ -1200,12 +1289,12 @@ func (m *Map[K, V]) RangeRelaxed(f func(key K, value V) bool) {
 	}
 }
 
-// AllRelaxed is similar to [RangeRelaxed], but returns an [iter.Seq2],
+// AllRelaxed is similar to [Map.RangeRelaxed], but returns an [iter.Seq2],
 // so is compatible with Go 1.23+ iterators. All of the same caveats
-// and behaviour from [RangeRelaxed] apply to AllRelaxed.
+// and behaviour from [Map.RangeRelaxed] apply to AllRelaxed.
 //
 // For stronger consistency guarantees where each key is visited at
-// most once, see [All].
+// most once, see [Map.All].
 func (m *Map[K, V]) AllRelaxed() iter.Seq2[K, V] {
 	return m.RangeRelaxed
 }
@@ -1318,6 +1407,11 @@ func (m *Map[K, V]) Clear() {
 }
 
 // Size returns current size of the map.
+//
+// Size doesn't iterate over the map, so its cost doesn't depend on
+// the number of entries. When the map is modified concurrently, the
+// result is an estimate that may not account for the modifications
+// in progress.
 func (m *Map[K, V]) Size() int {
 	return int(m.table.Load().sumSize())
 }
