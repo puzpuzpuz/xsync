@@ -552,14 +552,17 @@ func (m *Map[K, V]) LoadAndStore(key K, value V) (actual V, loaded bool) {
 // for type V is returned.
 //
 // valueFn is called at most once per LoadOrCompute call, and only
-// if the key is not present. If multiple goroutines call
-// LoadOrCompute for the same missing key at once, their functions
-// are called one after another, and as soon as a value is stored,
-// the remaining calls return it without calling their functions.
-// If a function cancels the computation, nothing is stored, so
-// the next one is called. A concurrent [Map.Clear] is an exception:
-// the functions called before and after it may run at the same
-// time.
+// if the key is not present.
+//
+// If multiple goroutines call LoadOrCompute for the same missing
+// key at once, their functions are called one after another. As
+// soon as one of them stores a value, the remaining calls return
+// it without calling their functions. If a function cancels the
+// computation, nothing is stored, so the next one is called.
+//
+// A concurrent [Map.Clear] is an exception. Clear doesn't wait for
+// a valueFn that is already running, so a LoadOrCompute call made
+// after the Clear may run its function at the same time.
 //
 // To return an error from valueFn, assign it to a variable declared
 // outside of the function and cancel the computation:

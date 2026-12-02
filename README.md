@@ -28,22 +28,7 @@ import (
 
 Minimal required Golang version is 1.24.
 
-*Note for pre-v4 users*: the main change between v3 and v4 is removal of non-generic data structures and some improvements in `Map` API. The old `*Of` types are kept as type aliases for the renamed data structures to simplify the migration, e.g. `MapOf` is an alias for `Map`. While the API has some breaking changes, the migration should be trivial:
-
-| v3 | v4 |
-| --- | --- |
-| `NewMapOf[K, V]()` | `NewMap[K, V]()` |
-| `NewMap()` (`string` keys, `interface{}` values) | `NewMap[string, any]()` |
-| `NewMapPresized(n)` (`string` keys, `interface{}` values) | `NewMap[string, any](WithPresize(n))` |
-| `NewMapOfPresized[K, V](n)` | `NewMap[K, V](WithPresize(n))` |
-| `NewMapOfWithHasher[K, V](hasher)` | removed; the built-in hash function is always used |
-| `ToPlainMapOf(m)` | `ToPlainMap(m)` |
-| `m.Compute(key, func(oldValue V, loaded bool) (newValue V, delete bool))` | `m.Compute(key, func(oldValue V, loaded bool) (newValue V, op ComputeOp))`; return `UpdateOp` instead of `false` and `DeleteOp` instead of `true` |
-| `m.LoadOrCompute(key, func() V)` | `m.LoadOrCompute(key, func() (newValue V, cancel bool))` |
-| `m.LoadOrTryCompute(key, valueFn)` | `m.LoadOrCompute(key, valueFn)` |
-| `NewMPMCQueueOf[T](n)`, `NewSPSCQueueOf[T](n)` | `NewMPMCQueue[T](n)`, `NewSPSCQueue[T](n)`; the capacity of `MPMCQueue` is now rounded up to the next power of 2 |
-| `NewMPMCQueue(n)`, `NewSPSCQueue(n)` (`interface{}` items) | `NewMPMCQueue[any](n)`, `NewSPSCQueue[any](n)` |
-| blocking `q.Enqueue(item)` and `q.Dequeue()` of `MPMCQueue` | removed; call `q.TryEnqueue(item)` and `q.TryDequeue()` in a loop |
+*Note for pre-v4 users*: the main change between v3 and v4 is removal of non-generic data structures and some improvements in `Map` API. The old `*Of` types are kept as type aliases for the renamed data structures to simplify the migration, e.g. `MapOf` is an alias for `Map`. While the API has some breaking changes, the migration should be trivial: see [Migrating from xsync v3](https://pkg.go.dev/github.com/puzpuzpuz/xsync/v4#hdr-Migrating_from_xsync_v3) in the package documentation for the list of changes.
 
 All data structures must be created with their `New*` functions and must not be copied after first use. Apart from `RBMutex`, their zero values are not usable. Most methods of a zero `Map`, `Counter` or queue panic, but some don't: for example, `TryDequeue` of a zero `SPSCQueue` always reports an empty queue.
 
