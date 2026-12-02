@@ -102,10 +102,13 @@ type MapOf[K comparable, V any] = Map[K, V]
 // Apart from the methods of sync.Map, the main methods are:
 //   - Compute atomically updates, deletes or inspects the value for
 //     a key. It replaces CompareAndSwap and CompareAndDelete methods
-//     of sync.Map, while Swap is named LoadAndStore here.
+//     of sync.Map.
+//   - LoadAndStore replaces Swap of sync.Map. Unlike Swap, it
+//     returns the given value, and not nil, if the key is missing.
 //   - LoadOrCompute returns the value for a key, computing and
-//     storing it first if the key is missing. Concurrent callers
-//     don't compute the value for the same key twice.
+//     storing it first if the key is missing. If multiple goroutines
+//     ask for the same missing key at once, then as soon as one of
+//     them stores a value, the rest get it without computing it.
 //   - DeleteMatching deletes the entries selected by a function.
 //   - Range and All iterate over the map. RangeRelaxed and
 //     AllRelaxed are faster, but may visit a key more than once.
@@ -524,7 +527,11 @@ func (m *Map[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
 // It stores the new value and returns the existing one, if present.
 // The loaded result is true if the existing value was loaded,
 // false otherwise. If there was no existing value, actual is
-// the given value. This method does what Swap does in sync.Map.
+// the given value.
+//
+// This method replaces Swap of sync.Map with one difference: for
+// a missing key, Swap returns nil, while LoadAndStore returns the
+// given value. Check loaded to tell if there was an existing value.
 func (m *Map[K, V]) LoadAndStore(key K, value V) (actual V, loaded bool) {
 	return m.doCompute(
 		key,
@@ -544,11 +551,15 @@ func (m *Map[K, V]) LoadAndStore(key K, value V) (actual V, loaded bool) {
 // cancel value, the computation is cancelled and the zero value
 // for type V is returned.
 //
-// valueFn is called at most once, and only if the key is not
-// present. If multiple goroutines call LoadOrCompute for the same
-// missing key at once, their functions never run concurrently,
-// and as soon as a value is stored, the remaining calls return it
-// without calling their functions.
+// valueFn is called at most once per LoadOrCompute call, and only
+// if the key is not present. If multiple goroutines call
+// LoadOrCompute for the same missing key at once, their functions
+// are called one after another, and as soon as a value is stored,
+// the remaining calls return it without calling their functions.
+// If a function cancels the computation, nothing is stored, so
+// the next one is called. A concurrent [Map.Clear] is an exception:
+// the functions called before and after it may run at the same
+// time.
 //
 // To return an error from valueFn, assign it to a variable declared
 // outside of the function and cancel the computation:

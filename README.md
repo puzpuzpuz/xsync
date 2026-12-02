@@ -34,16 +34,18 @@ Minimal required Golang version is 1.24.
 | --- | --- |
 | `NewMapOf[K, V]()` | `NewMap[K, V]()` |
 | `NewMap()` (`string` keys, `interface{}` values) | `NewMap[string, any]()` |
+| `NewMapPresized(n)` (`string` keys, `interface{}` values) | `NewMap[string, any](WithPresize(n))` |
 | `NewMapOfPresized[K, V](n)` | `NewMap[K, V](WithPresize(n))` |
 | `NewMapOfWithHasher[K, V](hasher)` | removed; the built-in hash function is always used |
 | `ToPlainMapOf(m)` | `ToPlainMap(m)` |
 | `m.Compute(key, func(oldValue V, loaded bool) (newValue V, delete bool))` | `m.Compute(key, func(oldValue V, loaded bool) (newValue V, op ComputeOp))`; return `UpdateOp` instead of `false` and `DeleteOp` instead of `true` |
 | `m.LoadOrCompute(key, func() V)` | `m.LoadOrCompute(key, func() (newValue V, cancel bool))` |
 | `m.LoadOrTryCompute(key, valueFn)` | `m.LoadOrCompute(key, valueFn)` |
-| `NewMPMCQueueOf[T](n)`, `NewSPSCQueueOf[T](n)` | `NewMPMCQueue[T](n)`, `NewSPSCQueue[T](n)` |
+| `NewMPMCQueueOf[T](n)`, `NewSPSCQueueOf[T](n)` | `NewMPMCQueue[T](n)`, `NewSPSCQueue[T](n)`; the capacity of `MPMCQueue` is now rounded up to the next power of 2 |
+| `NewMPMCQueue(n)`, `NewSPSCQueue(n)` (`interface{}` items) | `NewMPMCQueue[any](n)`, `NewSPSCQueue[any](n)` |
 | blocking `q.Enqueue(item)` and `q.Dequeue()` of `MPMCQueue` | removed; call `q.TryEnqueue(item)` and `q.TryDequeue()` in a loop |
 
-All data structures must be created with their `New*` functions and must not be copied after first use. Apart from `RBMutex`, their zero values are not usable: calling a method on, say, a zero `Map` or `Counter` panics.
+All data structures must be created with their `New*` functions and must not be copied after first use. Apart from `RBMutex`, their zero values are not usable. Most methods of a zero `Map`, `Counter` or queue panic, but some don't: for example, `TryDequeue` of a zero `SPSCQueue` always reports an empty queue.
 
 ### Counter
 
@@ -73,7 +75,7 @@ v, ok := m.Load("foo")
 s := m.Size()
 ```
 
-Unlike `sync.Map`, a `Map` must be created with `NewMap` since its zero value is not usable. Other than that, `Swap` of `sync.Map` is named `LoadAndStore` here, while `CompareAndSwap` and `CompareAndDelete` are covered by `Compute`.
+Unlike `sync.Map`, a `Map` must be created with `NewMap` since its zero value is not usable. Other than that, `Swap` of `sync.Map` is replaced with `LoadAndStore`, while `CompareAndSwap` and `CompareAndDelete` are covered by `Compute`. Notice that for a missing key `LoadAndStore` returns the given value, not `nil` like `Swap` does, so check the `loaded` result to tell if there was an existing value.
 
 `Compute` runs an atomic read-modify-write operation on the value for a key. The function passed to it returns `UpdateOp`, `DeleteOp` or `CancelOp` to tell what to do with the entry:
 
@@ -86,7 +88,7 @@ m.Compute("foo", func(oldValue int, loaded bool) (newValue int, op xsync.Compute
 })
 ```
 
-`LoadOrCompute` returns the value for a key, computing and storing it first if the key is missing. The function is called at most once, even if multiple goroutines request the same missing key at once:
+`LoadOrCompute` returns the value for a key, computing and storing it first if the key is missing. If multiple goroutines request the same missing key at once, the value is not computed over and over: as soon as one of them stores a value, the rest get it without calling their functions:
 
 ```go
 v, loaded := m.LoadOrCompute("bar", func() (newValue int, cancel bool) {
@@ -217,7 +219,7 @@ mu.Lock()
 mu.Unlock()
 ```
 
-Make sure to create the mutex with `NewRBMutex`: the zero value is a valid mutex, but its readers never take the fast path, so it's slower than `sync.RWMutex`. A reader token may be `nil`; pass it to `RUnlock` anyway.
+Make sure to create the mutex with `NewRBMutex`: the zero value is a valid mutex, but its readers never take the fast path, so it's slower than `sync.RWMutex`. The token returned by `RLock` may be `nil`; pass it to `RUnlock` anyway.
 
 `RBMutex` is based on a modified version of BRAVO (Biased Locking for Reader-Writer Locks) algorithm: https://arxiv.org/pdf/1810.01553.pdf
 
@@ -239,6 +241,8 @@ if mu.TryLock() {
 	mu.Unlock()
 }
 ```
+
+Call `RUnlock` only after a successful `TryRLock`. The token of a successful call may be `nil`, so check the returned flag, not the token.
 
 ## License
 

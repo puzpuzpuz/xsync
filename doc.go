@@ -25,8 +25,9 @@
 //
 // Create a data structure with its New function and share the returned
 // pointer. None of the types may be copied after first use. Except for
-// [RBMutex], the zero values are not usable: calling a method on
-// a zero [Map], [Counter] or queue panics.
+// [RBMutex], the zero values are not usable. Most methods of a zero
+// [Map], [Counter] or queue panic, but some don't: for example,
+// [SPSCQueue.TryDequeue] always reports an empty queue.
 //
 //	type Cache struct {
 //		entries *xsync.Map[string, Entry] // not xsync.Map[string, Entry]
@@ -60,10 +61,15 @@
 //
 // # Migrating from sync.Map
 //
-// [Map] has the methods of sync.Map, with a few differences: it has
-// type parameters, it must be created with [NewMap], Swap is named
-// [Map.LoadAndStore], and CompareAndSwap and CompareAndDelete are
-// replaced with [Map.Compute], which handles any conditional update.
+// [Map] has the methods of sync.Map, with a few differences:
+//
+//   - It has type parameters and must be created with [NewMap].
+//   - Swap is replaced with [Map.LoadAndStore]. For a missing key,
+//     Swap returns nil, while LoadAndStore returns the value passed
+//     to it, so check the loaded result instead of comparing the
+//     returned value with nil.
+//   - CompareAndSwap and CompareAndDelete are replaced with
+//     [Map.Compute], which handles any conditional update.
 //
 // # Migrating from xsync v3
 //
@@ -72,11 +78,14 @@
 //
 //   - MapOf, MPMCQueueOf and SPSCQueueOf are now [Map], [MPMCQueue] and
 //     [SPSCQueue]. The old names, as well as NewMapOf, NewMPMCQueueOf
-//     and NewSPSCQueueOf, are kept as deprecated aliases. The v3
-//     non-generic NewMap() is NewMap[string, any]() now.
-//   - NewMapOfPresized(n) is NewMap(WithPresize(n)) and ToPlainMapOf is
-//     [ToPlainMap]. NewMapOfWithHasher is gone: the built-in hash
-//     function is always used.
+//     and NewSPSCQueueOf, are kept as deprecated aliases.
+//   - The v3 non-generic constructors need type arguments now:
+//     NewMap() is NewMap[string, any](), NewMPMCQueue(n) is
+//     NewMPMCQueue[any](n) and NewSPSCQueue(n) is NewSPSCQueue[any](n).
+//   - NewMapOfPresized[K, V](n) is NewMap[K, V](WithPresize(n)),
+//     NewMapPresized(n) is NewMap[string, any](WithPresize(n)), and
+//     ToPlainMapOf is [ToPlainMap]. NewMapOfWithHasher is gone: the
+//     built-in hash function is always used.
 //   - The function passed to [Map.Compute] returns a [ComputeOp]
 //     instead of the delete flag: [UpdateOp] instead of false,
 //     [DeleteOp] instead of true, or [CancelOp] to keep the entry as
@@ -86,4 +95,7 @@
 //     gone: use [Map.LoadOrCompute].
 //   - The blocking Enqueue and Dequeue methods of MPMCQueue are gone:
 //     call [MPMCQueue.TryEnqueue] and [MPMCQueue.TryDequeue] in a loop.
+//   - The capacity of [MPMCQueue] is rounded up to the next power of
+//     2, while v3 used the given capacity as is. The capacity of
+//     [SPSCQueue] is still not rounded.
 package xsync

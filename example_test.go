@@ -105,8 +105,9 @@ func ExampleMap_LoadOrCompute() {
 
 	// compile returns the compiled pattern from the cache, compiling
 	// and storing it first if it's not there yet. If multiple
-	// goroutines ask for the same new pattern at once, it is compiled
-	// only once.
+	// goroutines ask for the same new valid pattern at once, it is
+	// compiled only once. An invalid pattern is not stored, so each
+	// of the goroutines compiles it and gets the error.
 	compile := func(pattern string) (*regexp.Regexp, error) {
 		var err error
 		re, _ := cache.LoadOrCompute(pattern, func() (newValue *regexp.Regexp, cancel bool) {

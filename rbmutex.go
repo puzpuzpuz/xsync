@@ -14,9 +14,11 @@ const nslowdown = 7
 var rtokenPool sync.Pool
 
 // RToken is a reader lock token. It is returned by [RBMutex.RLock]
-// and [RBMutex.TryRLock] and must be passed to exactly one
-// [RBMutex.RUnlock] call. A nil token is valid: it is returned
-// when the lock is acquired on the slow path.
+// and by a successful [RBMutex.TryRLock] call, and must be passed
+// to exactly one [RBMutex.RUnlock] call. A nil token is valid: it
+// is returned when the lock is acquired on the slow path. A failed
+// TryRLock call also returns a nil token, but it holds no lock, so
+// that token must not be passed to RUnlock.
 type RToken struct {
 	slot uint32
 	// Padding to prevent false sharing.
@@ -76,8 +78,9 @@ func NewRBMutex() *RBMutex {
 
 // TryRLock tries to lock m for reading without blocking.
 // When TryRLock succeeds, it returns true and a reader token.
-// In case of a failure, a false is returned. Check the returned
-// bool, not the token: the token of a successful call may be nil.
+// In case of a failure, a false is returned and RUnlock must not
+// be called. Check the returned bool, not the token: the token of
+// a successful call may be nil.
 func (mu *RBMutex) TryRLock() (bool, *RToken) {
 	if t := mu.fastRlock(); t != nil {
 		return true, t
