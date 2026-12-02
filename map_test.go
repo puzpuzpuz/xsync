@@ -1825,6 +1825,11 @@ func TestMapStaleGrow(t *testing.T) {
 // waitForTestGoroutineToSleepIn waits until a goroutine started by the test
 // sleeps on a sync.Cond in the given Map method. It returns false if that
 // doesn't happen within a few seconds.
+//
+// It parses the runtime.Stack output: the "[sync.Cond.Wait" goroutine status,
+// and frames like "pkg.(*Map[...]).method(" and "pkg_test.TestName.func1(".
+// This format is the same in Go 1.24 to 1.26. If a new Go release changes it,
+// the tests that use this helper fail with "did not sleep" errors.
 func waitForTestGoroutineToSleepIn(t *testing.T, method string) bool {
 	buf := make([]byte, 1<<20)
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {

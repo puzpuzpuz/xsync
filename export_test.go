@@ -100,5 +100,12 @@ func MapEndResize[K comparable, V any](m *Map[K, V], seq uint64) {
 		m.table.Store(nextTable)
 		m.nextTable.Store(nil)
 	}
-	m.cancelResize(seq)
+	// Same as the end of resize: a helper may register after the wait
+	// above, so wait for it to back off instead of overwriting resizeCtl.
+	m.resizeMu.Lock()
+	for !m.resizeCtl.CompareAndSwap(resizeCtl(seq+1, 0), resizeCtl(seq+2, 0)) {
+		runtime.Gosched()
+	}
+	m.resizeCond.Broadcast()
+	m.resizeMu.Unlock()
 }

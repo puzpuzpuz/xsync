@@ -516,7 +516,9 @@ func (m *Map[K, V]) LoadAndStore(key K, value V) (actual V, loaded bool) {
 // valueFn must not modify the map, including calls to [Map.Clear],
 // or iterate it with [Map.Range] or [Map.All]. Such calls may wait
 // for the locked bucket, directly or through a concurrent resize
-// that waits for it, and deadlock.
+// that waits for it, and deadlock. Reads that don't lock buckets,
+// such as [Map.Load], [Map.RangeRelaxed], [Map.AllRelaxed] and
+// [Map.Size], are safe.
 func (m *Map[K, V]) LoadOrCompute(
 	key K,
 	valueFn func() (newValue V, cancel bool),
@@ -562,7 +564,9 @@ func (m *Map[K, V]) LoadOrCompute(
 // valueFn must not modify the map, including calls to [Map.Clear],
 // or iterate it with [Map.Range] or [Map.All]. Such calls may wait
 // for the locked bucket, directly or through a concurrent resize
-// that waits for it, and deadlock.
+// that waits for it, and deadlock. Reads that don't lock buckets,
+// such as [Map.Load], [Map.RangeRelaxed], [Map.AllRelaxed] and
+// [Map.Size], are safe.
 func (m *Map[K, V]) Compute(
 	key K,
 	valueFn func(oldValue V, loaded bool) (newValue V, op ComputeOp),
@@ -800,9 +804,10 @@ func (m *Map[K, V]) waitForResize() {
 // resize grows, shrinks or clears the current table, depending on hint.
 // A shrink is skipped if it isn't needed (grow-only map, table at its minimum
 // length, or table not sparse enough), checking knownTable first and then the
-// current table. A grow is skipped if the current table is no longer knownTable:
-// the caller checked knownTable against the grow threshold, and another resize
-// has replaced it since then. The caller then checks the current table again.
+// current table. A grow is skipped if the current table is no longer knownTable,
+// checked before and after starting the resize: the caller checked knownTable
+// against the grow threshold, and another resize has replaced it since then.
+// The caller then checks the current table again.
 //
 // resize returns true if it did the resize or skipped an unneeded grow or shrink.
 // It returns false if another resize was already running or started concurrently.
@@ -811,8 +816,16 @@ func (m *Map[K, V]) waitForResize() {
 // must call it again.
 func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) bool {
 	knownTableLen := len(knownTable.buckets)
-	// Fast path for shrink attempts.
-	if hint == mapShrinkHint {
+	switch hint {
+	case mapGrowHint:
+		// Fast path for stale grow attempts. Skipping them here means that
+		// they don't start a resize, which would make writers wait for it
+		// and other resizes fail to start.
+		if m.table.Load() != knownTable {
+			return true
+		}
+	case mapShrinkHint:
+		// Fast path for shrink attempts.
 		if m.growOnly ||
 			m.minTableLen == knownTableLen ||
 			knownTable.sumSize() > int64((knownTableLen*entriesPerMapBucket)/mapShrinkFraction) {
@@ -832,7 +845,8 @@ func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) bool 
 	case mapGrowHint:
 		if table != knownTable {
 			// Another resize replaced the table after the caller saw it
-			// as overloaded. Give up and let the caller check the new one.
+			// as overloaded, and after the fast path check above.
+			// Give up and let the caller check the new one.
 			m.cancelResize(seq)
 			return true
 		}
@@ -1171,7 +1185,9 @@ func (m *Map[K, V]) AllRelaxed() iter.Seq2[K, V] {
 // f must not modify the map, including calls to [Map.Clear], or
 // iterate it with [Map.Range] or [Map.All]. Such calls may wait
 // for the locked bucket, directly or through a concurrent resize
-// that waits for it, and deadlock.
+// that waits for it, and deadlock. Reads that don't lock buckets,
+// such as [Map.Load], [Map.RangeRelaxed], [Map.AllRelaxed] and
+// [Map.Size], are safe.
 func (m *Map[K, V]) DeleteMatching(f func(key K, value V) (delete, stop bool)) int {
 	var totalDeleted int
 	var anyBucketEmptied bool
