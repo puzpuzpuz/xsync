@@ -1864,7 +1864,14 @@ func TestMapStaleGrow(t *testing.T) {
 func waitForTestGoroutineToSleepIn(t *testing.T, method string, done <-chan struct{}) bool {
 	buf := make([]byte, 1<<20)
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
-		stacks := string(buf[:runtime.Stack(buf, true)])
+		n := runtime.Stack(buf, true)
+		if n == len(buf) {
+			// runtime.Stack silently cuts off the stacks that don't fit,
+			// and the goroutine may be among them. Retry with a larger buffer.
+			buf = make([]byte, 2*len(buf))
+			continue
+		}
+		stacks := string(buf[:n])
 		for _, g := range strings.Split(stacks, "\n\n") {
 			if strings.Contains(g, "[sync.Cond.Wait") &&
 				strings.Contains(g, ")."+method+"(") &&
