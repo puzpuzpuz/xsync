@@ -1811,7 +1811,7 @@ func TestMapStaleGrow(t *testing.T) {
 			stats.RootBuckets, stats.TotalGrowths, DefaultMinMapTableLen)
 	}
 	if MapResizing(m) {
-		t.Fatal("skipped grow did not end the resize")
+		t.Fatal("map still resizing after a stale grow")
 	}
 	// A grow of the current table still grows it.
 	MapGrow(m, MapCurrentTable(m))

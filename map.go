@@ -805,9 +805,9 @@ func (m *Map[K, V]) waitForResize() {
 // A shrink is skipped if it isn't needed (grow-only map, table at its minimum
 // length, or table not sparse enough), checking knownTable first and then the
 // current table. A grow is skipped if the current table is no longer knownTable,
-// checked before and after starting the resize: the caller checked knownTable
-// against the grow threshold, and another resize has replaced it since then.
-// The caller then checks the current table again.
+// because another resize may have replaced it since the caller checked it
+// against the grow threshold. This is checked before and after starting the
+// resize. The caller then checks the current table again.
 //
 // resize returns true if it did the resize or skipped an unneeded grow or shrink.
 // It returns false if another resize was already running or started concurrently.
@@ -916,6 +916,9 @@ func (m *Map[K, V]) publishNextTable(newTable *mapTable[K, V]) {
 
 // cancelResize ends the resize started by the CAS from seq to seq+1
 // without replacing the table, and wakes up all waiters.
+// It must be called before publishNextTable: helpers register only
+// once a next table is published, so a plain store can't overwrite
+// a helper count here.
 func (m *Map[K, V]) cancelResize(seq uint64) {
 	m.resizeMu.Lock()
 	m.resizeCtl.Store(resizeCtl(seq+2, 0))
