@@ -177,7 +177,7 @@ type counterStripe struct {
 // entriesPerMapBucket entries.
 type bucketPadded struct {
 	//lint:ignore U1000 ensure each bucket takes two cache lines on both 32 and 64-bit archs
-	pad [cacheLineSize - unsafe.Sizeof(bucket{})]byte
+	pad [(cacheLineSize - unsafe.Sizeof(bucket{})%cacheLineSize) % cacheLineSize]byte
 	bucket
 }
 
