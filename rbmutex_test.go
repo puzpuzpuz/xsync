@@ -40,6 +40,60 @@ func TestRBMutexInvalidRUnlock(t *testing.T) {
 	mu.RUnlock(fakeToken)
 }
 
+func TestRBMutexZeroValueReadersDoNotAllocate(t *testing.T) {
+	var mu RBMutex
+	allocs := testing.AllocsPerRun(100, func() {
+		tk := mu.RLock()
+		mu.RUnlock(tk)
+	})
+	if allocs != 0 {
+		t.Fatalf("RLock+RUnlock on a zero value allocated: %v allocs/op", allocs)
+	}
+	allocs = testing.AllocsPerRun(100, func() {
+		ok, tk := mu.TryRLock()
+		if !ok {
+			t.Fatal("TryRLock failed on an unlocked mutex")
+		}
+		mu.RUnlock(tk)
+	})
+	if allocs != 0 {
+		t.Fatalf("TryRLock+RUnlock on a zero value allocated: %v allocs/op", allocs)
+	}
+}
+
+func TestRBMutexZeroValueConcurrent(t *testing.T) {
+	var mu RBMutex
+	var activity int32
+	const n = 1000
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < n; j++ {
+				tk := mu.RLock()
+				if a := atomic.AddInt32(&activity, 1); a < 1 || a >= 10000 {
+					t.Errorf("reader saw activity %d", a)
+				}
+				atomic.AddInt32(&activity, -1)
+				mu.RUnlock(tk)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for j := 0; j < n; j++ {
+				mu.Lock()
+				if a := atomic.AddInt32(&activity, 10000); a != 10000 {
+					t.Errorf("writer saw activity %d", a)
+				}
+				atomic.AddInt32(&activity, -10000)
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 func TestRBMutexSerialOptimisticReader(t *testing.T) {
 	const numCalls = 10
 	mu := NewRBMutex()
@@ -323,6 +377,17 @@ func BenchmarkRBMutexWorkWrite100000(b *testing.B) {
 
 func BenchmarkRBMutexWorkWrite1000(b *testing.B) {
 	benchmarkRBMutex(b, -1, 100, 1000)
+}
+
+func BenchmarkRBMutexZeroValueReadOnly(b *testing.B) {
+	var mu RBMutex
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			tk := mu.RLock()
+			mu.RUnlock(tk)
+		}
+	})
 }
 
 func benchmarkRWMutex(b *testing.B, parallelism, localWork, writeRatio int) {
