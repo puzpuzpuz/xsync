@@ -204,7 +204,7 @@ mu.Lock()
 mu.Unlock()
 ```
 
-Make sure to create the mutex with `NewRBMutex`: the zero value is a valid mutex, but its readers never take the fast path, so it's slower than `sync.RWMutex`. The token returned by `RLock` may be `nil`; pass it to `RUnlock` anyway.
+Make sure to create the mutex with `NewRBMutex`: the zero value is a valid mutex, but its readers never take the fast path, so it's no faster than `sync.RWMutex`. The token returned by `RLock` may be `nil`; pass it to `RUnlock` anyway.
 
 `RBMutex` is based on a modified version of BRAVO (Biased Locking for Reader-Writer Locks) algorithm: https://arxiv.org/pdf/1810.01553.pdf
 

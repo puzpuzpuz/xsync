@@ -30,7 +30,7 @@ type RToken struct {
 //
 // RBMutex instances should be created with NewRBMutex function.
 // The zero value for a RBMutex is an unlocked mutex as well, but
-// its readers never take the fast path, so it is slower than
+// its readers never take the fast path, so it behaves like
 // a sync.RWMutex. A RBMutex must not be copied after first use.
 //
 // RLock returns a token that must be passed to RUnlock:
@@ -87,7 +87,7 @@ func (mu *RBMutex) TryRLock() (bool, *RToken) {
 	}
 	// Optimistic slow path.
 	if mu.rw.TryRLock() {
-		if atomic.LoadInt32(&mu.rbias) == 0 && time.Now().After(mu.inhibitUntil) {
+		if len(mu.rslots) > 0 && atomic.LoadInt32(&mu.rbias) == 0 && time.Now().After(mu.inhibitUntil) {
 			atomic.StoreInt32(&mu.rbias, 1)
 		}
 		return true, nil
@@ -107,7 +107,7 @@ func (mu *RBMutex) RLock() *RToken {
 	}
 	// Slow path.
 	mu.rw.RLock()
-	if atomic.LoadInt32(&mu.rbias) == 0 && time.Now().After(mu.inhibitUntil) {
+	if len(mu.rslots) > 0 && atomic.LoadInt32(&mu.rbias) == 0 && time.Now().After(mu.inhibitUntil) {
 		atomic.StoreInt32(&mu.rbias, 1)
 	}
 	return nil
@@ -138,6 +138,7 @@ func (mu *RBMutex) fastRlock() *RToken {
 			}
 			// Contention detected. Give a try with the next slot.
 		}
+		rtokenPool.Put(t)
 	}
 	return nil
 }
