@@ -519,6 +519,7 @@ func (m *Map[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
 		},
 		loadOrComputeOp,
 		false,
+		false,
 	)
 }
 
@@ -539,6 +540,7 @@ func (m *Map[K, V]) LoadAndStore(key K, value V) (actual V, loaded bool) {
 			return value, UpdateOp
 		},
 		noLoadOp,
+		false,
 		false,
 	)
 }
@@ -610,6 +612,7 @@ func (m *Map[K, V]) LoadOrCompute(
 		},
 		loadOrComputeOp,
 		false,
+		true,
 	)
 }
 
@@ -664,7 +667,7 @@ func (m *Map[K, V]) Compute(
 	key K,
 	valueFn func(oldValue V, loaded bool) (newValue V, op ComputeOp),
 ) (actual V, ok bool) {
-	return m.doCompute(key, valueFn, noLoadOp, true)
+	return m.doCompute(key, valueFn, noLoadOp, true, true)
 }
 
 // LoadAndDelete deletes the value for a key, returning the previous
@@ -677,6 +680,7 @@ func (m *Map[K, V]) LoadAndDelete(key K) (value V, loaded bool) {
 			return value, DeleteOp
 		},
 		loadAndDeleteOp,
+		false,
 		false,
 	)
 }
@@ -691,6 +695,7 @@ func (m *Map[K, V]) doCompute(
 	valueFn func(oldValue V, loaded bool) (V, ComputeOp),
 	loadOp loadOp,
 	computeOnly bool,
+	userFn bool,
 ) (V, bool) {
 	for {
 	compute_attempt:
@@ -773,7 +778,13 @@ func (m *Map[K, V]) doCompute(
 						// snapshot won't be correct in case of multiple Store calls
 						// using the same value.
 						oldv := e.value
-						newv, op := valueFn(oldv, true)
+						var newv V
+						var op ComputeOp
+						if userFn {
+							newv, op = callLocked(&rootb.mu, valueFn, oldv, true)
+						} else {
+							newv, op = valueFn(oldv, true)
+						}
 						switch op {
 						case DeleteOp:
 							// Deletion.
@@ -820,7 +831,13 @@ func (m *Map[K, V]) doCompute(
 				if emptyb != nil {
 					// Insertion into an existing bucket.
 					var zeroV V
-					newValue, op := valueFn(zeroV, false)
+					var newValue V
+					var op ComputeOp
+					if userFn {
+						newValue, op = callLocked(&rootb.mu, valueFn, zeroV, false)
+					} else {
+						newValue, op = valueFn(zeroV, false)
+					}
 					switch op {
 					case DeleteOp, CancelOp:
 						rootb.mu.Unlock()
@@ -846,7 +863,13 @@ func (m *Map[K, V]) doCompute(
 				}
 				// Insertion into a new bucket.
 				var zeroV V
-				newValue, op := valueFn(zeroV, false)
+				var newValue V
+				var op ComputeOp
+				if userFn {
+					newValue, op = callLocked(&rootb.mu, valueFn, zeroV, false)
+				} else {
+					newValue, op = valueFn(zeroV, false)
+				}
 				switch op {
 				case DeleteOp, CancelOp:
 					rootb.mu.Unlock()
@@ -868,6 +891,25 @@ func (m *Map[K, V]) doCompute(
 			b = (*bucketPadded)(b.next)
 		}
 	}
+}
+
+// callLocked calls fn while mu is held. If fn panics or calls
+// runtime.Goexit, mu is unlocked, so that the bucket doesn't stay locked.
+func callLocked[V any](
+	mu *sync.Mutex,
+	fn func(oldValue V, loaded bool) (V, ComputeOp),
+	oldv V,
+	loaded bool,
+) (newv V, op ComputeOp) {
+	ok := false
+	defer func() {
+		if !ok {
+			mu.Unlock()
+		}
+	}()
+	newv, op = fn(oldv, loaded)
+	ok = true
+	return newv, op
 }
 
 func (m *Map[K, V]) newerTableExists(table *mapTable[K, V]) bool {

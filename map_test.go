@@ -2381,6 +2381,197 @@ func TestToPlainMap(t *testing.T) {
 	}
 }
 
+func TestMapComputePanicReleasesLock(t *testing.T) {
+	const panicVal = "at the disco"
+
+	expectPanic := func(t *testing.T, fn func()) {
+		t.Helper()
+		var recovered any
+		func() {
+			defer func() {
+				recovered = recover()
+			}()
+			fn()
+		}()
+		if recovered != panicVal {
+			t.Fatalf("recovered %v, expected %q", recovered, panicVal)
+		}
+	}
+
+	expectGoexit := func(t *testing.T, fn func()) {
+		t.Helper()
+		exited := make(chan bool, 1)
+		go func() {
+			returned := false
+			defer func() {
+				exited <- !returned
+			}()
+			fn()
+			returned = true
+		}()
+		select {
+		case didGoexit := <-exited:
+			if !didGoexit {
+				t.Fatal("callback did not exit via runtime.Goexit")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timeout waiting for runtime.Goexit goroutine")
+		}
+	}
+
+	assertBucketUnlocked := func(t *testing.T, m *Map[string, int], key string, wantVal int) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() {
+			m.Compute(key, func(old int, loaded bool) (int, ComputeOp) {
+				return old + 1, UpdateOp
+			})
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("deadlock: bucket lock was not released")
+		}
+		if v, ok := m.Load(key); !ok || v != wantVal {
+			t.Fatalf("got (%d, %v), expected (%d, true)", v, ok, wantVal)
+		}
+	}
+
+	fillBucket := func(t *testing.T, m *Map[string, int]) string {
+		t.Helper()
+		const targetBucket = 0
+		stored := 0
+		for i := 0; ; i++ {
+			k := "k" + strconv.Itoa(i)
+			if MapBucketIndex(m, k) != targetBucket {
+				continue
+			}
+			if stored < EntriesPerMapBucket {
+				m.Store(k, stored)
+				stored++
+				continue
+			}
+			stats := m.Stats()
+			if stats.TotalBuckets != stats.RootBuckets {
+				t.Fatalf("expected no overflow buckets yet, got %d total vs %d root", stats.TotalBuckets, stats.RootBuckets)
+			}
+			return k
+		}
+	}
+
+	exitModes := []struct {
+		name  string
+		abort func()
+		run   func(t *testing.T, fn func())
+	}{
+		{
+			name:  "panic",
+			abort: func() { panic(panicVal) },
+			run:   expectPanic,
+		},
+		{
+			name:  "goexit",
+			abort: func() { runtime.Goexit() },
+			run:   expectGoexit,
+		},
+	}
+
+	for _, mode := range exitModes {
+		t.Run("Compute/existing-key/"+mode.name, func(t *testing.T) {
+			m := NewMap[string, int]()
+			m.Store("k", 1)
+
+			mode.run(t, func() {
+				m.Compute("k", func(old int, loaded bool) (int, ComputeOp) {
+					mode.abort()
+					return old, CancelOp
+				})
+			})
+
+			assertBucketUnlocked(t, m, "k", 2)
+		})
+
+		t.Run("Compute/missing-key-free-slot/"+mode.name, func(t *testing.T) {
+			m := NewMap[string, int]()
+
+			mode.run(t, func() {
+				m.Compute("k", func(old int, loaded bool) (int, ComputeOp) {
+					mode.abort()
+					return old, CancelOp
+				})
+			})
+
+			if _, ok := m.Load("k"); ok {
+				t.Fatal("key should not exist after aborted Compute")
+			}
+			assertBucketUnlocked(t, m, "k", 1)
+		})
+
+		t.Run("Compute/missing-key-full-bucket/"+mode.name, func(t *testing.T) {
+			m := NewMap[string, int]()
+			k := fillBucket(t, m)
+
+			mode.run(t, func() {
+				m.Compute(k, func(old int, loaded bool) (int, ComputeOp) {
+					mode.abort()
+					return old, CancelOp
+				})
+			})
+
+			if _, ok := m.Load(k); ok {
+				t.Fatal("key should not exist after aborted Compute")
+			}
+			if stats := m.Stats(); stats.TotalBuckets != stats.RootBuckets {
+				t.Fatalf("expected no overflow bucket after aborted Compute, got %d total vs %d root", stats.TotalBuckets, stats.RootBuckets)
+			}
+			assertBucketUnlocked(t, m, k, 1)
+			if stats := m.Stats(); stats.TotalBuckets != stats.RootBuckets+1 {
+				t.Fatalf("expected overflow bucket after follow-up Compute, got %d total vs %d root", stats.TotalBuckets, stats.RootBuckets)
+			}
+		})
+
+		t.Run("LoadOrCompute/missing-key-free-slot/"+mode.name, func(t *testing.T) {
+			m := NewMap[string, int]()
+
+			mode.run(t, func() {
+				m.LoadOrCompute("k", func() (int, bool) {
+					mode.abort()
+					return 0, true
+				})
+			})
+
+			if _, ok := m.Load("k"); ok {
+				t.Fatal("key should not exist after aborted LoadOrCompute")
+			}
+			assertBucketUnlocked(t, m, "k", 1)
+		})
+
+		t.Run("LoadOrCompute/missing-key-full-bucket/"+mode.name, func(t *testing.T) {
+			m := NewMap[string, int]()
+			k := fillBucket(t, m)
+
+			mode.run(t, func() {
+				m.LoadOrCompute(k, func() (int, bool) {
+					mode.abort()
+					return 0, true
+				})
+			})
+
+			if _, ok := m.Load(k); ok {
+				t.Fatal("key should not exist after aborted LoadOrCompute")
+			}
+			if stats := m.Stats(); stats.TotalBuckets != stats.RootBuckets {
+				t.Fatalf("expected no overflow bucket after aborted LoadOrCompute, got %d total vs %d root", stats.TotalBuckets, stats.RootBuckets)
+			}
+			assertBucketUnlocked(t, m, k, 1)
+			if stats := m.Stats(); stats.TotalBuckets != stats.RootBuckets+1 {
+				t.Fatalf("expected overflow bucket after follow-up Compute, got %d total vs %d root", stats.TotalBuckets, stats.RootBuckets)
+			}
+		})
+	}
+}
+
 func BenchmarkMap_NoWarmUp(b *testing.B) {
 	for _, bc := range benchmarkCases {
 		if bc.readPercentage == 100 {
