@@ -594,7 +594,11 @@ func (m *Map[K, V]) LoadOrCompute(
 	key K,
 	valueFn func() (newValue V, cancel bool),
 ) (value V, loaded bool) {
-	return m.doCompute(
+	if value, loaded = m.Load(key); loaded {
+		return value, true
+	}
+	var computed bool
+	value, ok := m.doCompute(
 		key,
 		func(oldValue V, loaded bool) (V, ComputeOp) {
 			if loaded {
@@ -602,12 +606,13 @@ func (m *Map[K, V]) LoadOrCompute(
 			}
 			newValue, c := valueFn()
 			if !c {
+				computed = true
 				return newValue, UpdateOp
 			}
 			return oldValue, CancelOp
 		},
-		false,
 	)
+	return value, ok && !computed
 }
 
 // Compute either sets the computed new value for the key,
@@ -661,7 +666,7 @@ func (m *Map[K, V]) Compute(
 	key K,
 	valueFn func(oldValue V, loaded bool) (newValue V, op ComputeOp),
 ) (actual V, ok bool) {
-	return m.doCompute(key, valueFn, true)
+	return m.doCompute(key, valueFn)
 }
 
 // LoadAndDelete deletes the value for a key, returning the previous
@@ -684,78 +689,36 @@ func (m *Map[K, V]) Delete(key K) {
 
 // doCompute executes a user-supplied valueFn under the bucket lock,
 // releasing the lock if valueFn panics or calls runtime.Goexit.
-// Used by Compute (computeOnly=true) and LoadOrCompute (computeOnly=false).
+// Used by Compute and LoadOrCompute.
 func (m *Map[K, V]) doCompute(
 	key K,
 	valueFn func(oldValue V, loaded bool) (V, ComputeOp),
-	computeOnly bool,
 ) (V, bool) {
-	var (
-		emptyb   *bucketPadded
-		emptyidx int
-		table    = m.table.Load()
-		tableLen = len(table.buckets)
-		hash     uint64
-	)
-	if m.intKey {
-		hash = hashUint64(table.intSeed, toUint64(key))
-	} else {
-		hash = maphash.Comparable(table.seed, key)
-	}
-	h2v := h2(hash)
-	h2w := broadcast(h2v)
-	bidx := uint64(tableLen-1) & h1(hash)
-	rootb := &table.buckets[bidx]
-
-	if !computeOnly {
-		// Fast lock-free lookup for LoadOrCompute before registering defer.
-		b := rootb
-		for {
-			metaw := atomic.LoadUint64(&b.meta)
-			markedw := markZeroBytes(metaw^h2w) & metaMask
-			for markedw != 0 {
-				idx := firstMarkedByteIndex(markedw)
-				eptr := atomic.LoadPointer(&b.entries[idx])
-				if eptr != nil {
-					e := (*entry[K, V])(eptr)
-					if e.key == key {
-						return e.value, true
-					}
-				}
-				markedw &= markedw - 1
-			}
-			bptr := atomic.LoadPointer(&b.next)
-			if bptr == nil {
-				break
-			}
-			b = (*bucketPadded)(bptr)
-		}
-	}
-
 	var lockedMu *sync.Mutex
 	defer func() {
 		if lockedMu != nil {
 			lockedMu.Unlock()
 		}
 	}()
-
-compute_attempt:
-	for first := true; ; first = false {
-		if !first {
-			emptyb = nil
-			emptyidx = 0
-			table = m.table.Load()
-			tableLen = len(table.buckets)
-			if m.intKey {
-				hash = hashUint64(table.intSeed, toUint64(key))
-			} else {
-				hash = maphash.Comparable(table.seed, key)
-			}
-			h2v = h2(hash)
-			h2w = broadcast(h2v)
-			bidx = uint64(tableLen-1) & h1(hash)
-			rootb = &table.buckets[bidx]
+	for {
+	compute_attempt:
+		var (
+			emptyb   *bucketPadded
+			emptyidx int
+		)
+		table := m.table.Load()
+		tableLen := len(table.buckets)
+		var hash uint64
+		if m.intKey {
+			hash = hashUint64(table.intSeed, toUint64(key))
+		} else {
+			hash = maphash.Comparable(table.seed, key)
 		}
+		h1 := h1(hash)
+		h2 := h2(hash)
+		h2w := broadcast(h2)
+		bidx := uint64(tableLen-1) & h1
+		rootb := &table.buckets[bidx]
 
 		rootb.mu.Lock()
 		// The following two checks must go in reverse to what's
@@ -764,12 +727,12 @@ compute_attempt:
 			// Resize is in progress. Help with the transfer, then go for another attempt.
 			rootb.mu.Unlock()
 			m.helpResize(seq)
-			continue compute_attempt
+			goto compute_attempt
 		}
 		if m.newerTableExists(table) {
 			// Someone resized the table. Go for another attempt.
 			rootb.mu.Unlock()
-			continue compute_attempt
+			goto compute_attempt
 		}
 		b := rootb
 		for {
@@ -782,10 +745,6 @@ compute_attempt:
 					e := (*entry[K, V])(eptr)
 					if e.key == key {
 						// In-place update/delete.
-						// We get a copy of the value via an interface{} on each call,
-						// thus the live value pointers are unique. Otherwise atomic
-						// snapshot won't be correct in case of multiple Store calls
-						// using the same value.
 						oldv := e.value
 						lockedMu = &rootb.mu
 						newv, op := valueFn(oldv, true)
@@ -803,7 +762,7 @@ compute_attempt:
 							if newmetaw == 0 {
 								m.resize(table, mapShrinkHint)
 							}
-							return oldv, !computeOnly
+							return oldv, false
 						case UpdateOp:
 							newe := new(entry[K, V])
 							newe.key = key
@@ -813,12 +772,7 @@ compute_attempt:
 							newv = oldv
 						}
 						rootb.mu.Unlock()
-						if computeOnly {
-							// Compute expects the new value to be returned.
-							return newv, true
-						}
-						// LoadOrCompute expects the existing value to be returned.
-						return oldv, true
+						return newv, true
 					}
 				}
 				markedw &= markedw - 1
@@ -833,36 +787,15 @@ compute_attempt:
 				}
 			}
 			if b.next == nil {
-				if emptyb != nil {
-					// Insertion into an existing bucket.
-					var zeroV V
-					lockedMu = &rootb.mu
-					newValue, op := valueFn(zeroV, false)
-					lockedMu = nil
-					switch op {
-					case DeleteOp, CancelOp:
+				if emptyb == nil {
+					growThreshold := float64(tableLen) * entriesPerMapBucket * mapLoadFactor
+					if table.sumSize() > int64(growThreshold) {
+						// Need to grow the table. Then go for another attempt.
 						rootb.mu.Unlock()
-						return zeroV, false
-					default:
-						newe := new(entry[K, V])
-						newe.key = key
-						newe.value = newValue
-						// First we update meta, then the entry.
-						atomic.StoreUint64(&emptyb.meta, setByte(emptyb.meta, h2v, emptyidx))
-						atomic.StorePointer(&emptyb.entries[emptyidx], unsafe.Pointer(newe))
-						rootb.mu.Unlock()
-						table.addSize(bidx, 1)
-						return newValue, computeOnly
+						m.resize(table, mapGrowHint)
+						goto compute_attempt
 					}
 				}
-				growThreshold := float64(tableLen) * entriesPerMapBucket * mapLoadFactor
-				if table.sumSize() > int64(growThreshold) {
-					// Need to grow the table. Then go for another attempt.
-					rootb.mu.Unlock()
-					m.resize(table, mapGrowHint)
-					continue compute_attempt
-				}
-				// Insertion into a new bucket.
 				var zeroV V
 				lockedMu = &rootb.mu
 				newValue, op := valueFn(zeroV, false)
@@ -872,17 +805,24 @@ compute_attempt:
 					rootb.mu.Unlock()
 					return zeroV, false
 				default:
-					// Create and append a bucket.
-					newb := new(bucketPadded)
-					newb.meta = setByte(0, h2v, 0)
 					newe := new(entry[K, V])
 					newe.key = key
 					newe.value = newValue
-					newb.entries[0] = unsafe.Pointer(newe)
-					atomic.StorePointer(&b.next, unsafe.Pointer(newb))
+					if emptyb != nil {
+						// Insertion into an existing bucket.
+						// First we update meta, then the entry.
+						atomic.StoreUint64(&emptyb.meta, setByte(emptyb.meta, h2, emptyidx))
+						atomic.StorePointer(&emptyb.entries[emptyidx], unsafe.Pointer(newe))
+					} else {
+						// Insertion into a new bucket.
+						newb := new(bucketPadded)
+						newb.meta = setByte(0, h2, 0)
+						newb.entries[0] = unsafe.Pointer(newe)
+						atomic.StorePointer(&b.next, unsafe.Pointer(newb))
+					}
 					rootb.mu.Unlock()
 					table.addSize(bidx, 1)
-					return newValue, computeOnly
+					return newValue, true
 				}
 			}
 			b = (*bucketPadded)(b.next)
