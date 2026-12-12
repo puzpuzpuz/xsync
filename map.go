@@ -78,7 +78,7 @@ type loadOp int
 
 const (
 	noLoadOp loadOp = iota
-	loadOrComputeOp
+	loadOrStoreOp
 	loadAndDeleteOp
 )
 
@@ -517,7 +517,7 @@ func (m *Map[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
 			}
 			return value, UpdateOp
 		},
-		loadOrComputeOp,
+		loadOrStoreOp,
 	)
 }
 
@@ -855,7 +855,7 @@ func (m *Map[K, V]) doComputeUnsafe(
 		h1 := h1(hash)
 		h2 := h2(hash)
 		h2w := broadcast(h2)
-		bidx := uint64(len(table.buckets)-1) & h1
+		bidx := uint64(tableLen-1) & h1
 		rootb := &table.buckets[bidx]
 
 		if loadOp != noLoadOp {
@@ -870,7 +870,7 @@ func (m *Map[K, V]) doComputeUnsafe(
 					if eptr != nil {
 						e := (*entry[K, V])(eptr)
 						if e.key == key {
-							if loadOp == loadOrComputeOp {
+							if loadOp == loadOrStoreOp {
 								return e.value, true
 							}
 							break load
@@ -957,34 +957,15 @@ func (m *Map[K, V]) doComputeUnsafe(
 				}
 			}
 			if b.next == nil {
-				if emptyb != nil {
-					// Insertion into an existing bucket.
-					var zeroV V
-					newValue, op := valueFn(zeroV, false)
-					switch op {
-					case DeleteOp, CancelOp:
+				if emptyb == nil {
+					growThreshold := float64(tableLen) * entriesPerMapBucket * mapLoadFactor
+					if table.sumSize() > int64(growThreshold) {
+						// Need to grow the table. Then go for another attempt.
 						rootb.mu.Unlock()
-						return zeroV, false
-					default:
-						newe := new(entry[K, V])
-						newe.key = key
-						newe.value = newValue
-						// First we update meta, then the entry.
-						atomic.StoreUint64(&emptyb.meta, setByte(emptyb.meta, h2, emptyidx))
-						atomic.StorePointer(&emptyb.entries[emptyidx], unsafe.Pointer(newe))
-						rootb.mu.Unlock()
-						table.addSize(bidx, 1)
-						return newValue, false
+						m.resize(table, mapGrowHint)
+						goto compute_attempt
 					}
 				}
-				growThreshold := float64(tableLen) * entriesPerMapBucket * mapLoadFactor
-				if table.sumSize() > int64(growThreshold) {
-					// Need to grow the table. Then go for another attempt.
-					rootb.mu.Unlock()
-					m.resize(table, mapGrowHint)
-					goto compute_attempt
-				}
-				// Insertion into a new bucket.
 				var zeroV V
 				newValue, op := valueFn(zeroV, false)
 				switch op {
@@ -992,14 +973,21 @@ func (m *Map[K, V]) doComputeUnsafe(
 					rootb.mu.Unlock()
 					return zeroV, false
 				default:
-					// Create and append a bucket.
-					newb := new(bucketPadded)
-					newb.meta = setByte(0, h2, 0)
 					newe := new(entry[K, V])
 					newe.key = key
 					newe.value = newValue
-					newb.entries[0] = unsafe.Pointer(newe)
-					atomic.StorePointer(&b.next, unsafe.Pointer(newb))
+					if emptyb != nil {
+						// Insertion into an existing bucket.
+						// First we update meta, then the entry.
+						atomic.StoreUint64(&emptyb.meta, setByte(emptyb.meta, h2, emptyidx))
+						atomic.StorePointer(&emptyb.entries[emptyidx], unsafe.Pointer(newe))
+					} else {
+						// Insertion into a new bucket.
+						newb := new(bucketPadded)
+						newb.meta = setByte(0, h2, 0)
+						newb.entries[0] = unsafe.Pointer(newe)
+						atomic.StorePointer(&b.next, unsafe.Pointer(newb))
+					}
 					rootb.mu.Unlock()
 					table.addSize(bidx, 1)
 					return newValue, false

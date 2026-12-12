@@ -953,13 +953,27 @@ func TestMapLoadOrCompute_ConcurrentExistingKey(t *testing.T) {
 			defer wg.Done()
 			m.Store(1, 42)
 		}()
+		var gotV int
+		var loaded bool
 		go func() {
 			defer wg.Done()
-			m.LoadOrCompute(1, func() (int, bool) {
+			gotV, loaded = m.LoadOrCompute(1, func() (int, bool) {
 				return 100, false
 			})
 		}()
 		wg.Wait()
+		switch gotV {
+		case 42:
+			if !loaded {
+				t.Fatalf("expected loaded=true when existing value 42 is returned")
+			}
+		case 100:
+			if loaded {
+				t.Fatalf("expected loaded=false when computed value 100 is returned")
+			}
+		default:
+			t.Fatalf("unexpected LoadOrCompute value: %d (loaded=%v)", gotV, loaded)
+		}
 		v, ok := m.Load(1)
 		if !ok {
 			t.Fatal("key should exist")
