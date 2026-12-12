@@ -509,7 +509,7 @@ func (m *Map[K, V]) Store(key K, value V) {
 // Otherwise, it stores and returns the given value.
 // The loaded result is true if the value was loaded, false if stored.
 func (m *Map[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
-	return m.doCompute(
+	return m.doComputeUnsafe(
 		key,
 		func(oldValue V, loaded bool) (V, ComputeOp) {
 			if loaded {
@@ -518,8 +518,6 @@ func (m *Map[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
 			return value, UpdateOp
 		},
 		loadOrComputeOp,
-		false,
-		false,
 	)
 }
 
@@ -534,14 +532,12 @@ func (m *Map[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
 // a missing key, Swap returns nil, while LoadAndStore returns the
 // given value. Check loaded to tell if there was an existing value.
 func (m *Map[K, V]) LoadAndStore(key K, value V) (actual V, loaded bool) {
-	return m.doCompute(
+	return m.doComputeUnsafe(
 		key,
 		func(V, bool) (V, ComputeOp) {
 			return value, UpdateOp
 		},
 		noLoadOp,
-		false,
-		false,
 	)
 }
 
@@ -610,9 +606,7 @@ func (m *Map[K, V]) LoadOrCompute(
 			}
 			return oldValue, CancelOp
 		},
-		loadOrComputeOp,
 		false,
-		true,
 	)
 }
 
@@ -667,21 +661,19 @@ func (m *Map[K, V]) Compute(
 	key K,
 	valueFn func(oldValue V, loaded bool) (newValue V, op ComputeOp),
 ) (actual V, ok bool) {
-	return m.doCompute(key, valueFn, noLoadOp, true, true)
+	return m.doCompute(key, valueFn, true)
 }
 
 // LoadAndDelete deletes the value for a key, returning the previous
 // value if any. The loaded result reports whether the key was
 // present.
 func (m *Map[K, V]) LoadAndDelete(key K) (value V, loaded bool) {
-	return m.doCompute(
+	return m.doComputeUnsafe(
 		key,
 		func(value V, loaded bool) (V, ComputeOp) {
 			return value, DeleteOp
 		},
 		loadAndDeleteOp,
-		false,
-		false,
 	)
 }
 
@@ -690,12 +682,221 @@ func (m *Map[K, V]) Delete(key K) {
 	m.LoadAndDelete(key)
 }
 
+// doCompute executes a user-supplied valueFn under the bucket lock,
+// releasing the lock if valueFn panics or calls runtime.Goexit.
+// Used by Compute (computeOnly=true) and LoadOrCompute (computeOnly=false).
 func (m *Map[K, V]) doCompute(
 	key K,
 	valueFn func(oldValue V, loaded bool) (V, ComputeOp),
-	loadOp loadOp,
 	computeOnly bool,
-	userFn bool,
+) (V, bool) {
+	var (
+		emptyb   *bucketPadded
+		emptyidx int
+		table    = m.table.Load()
+		tableLen = len(table.buckets)
+		hash     uint64
+	)
+	if m.intKey {
+		hash = hashUint64(table.intSeed, toUint64(key))
+	} else {
+		hash = maphash.Comparable(table.seed, key)
+	}
+	h2v := h2(hash)
+	h2w := broadcast(h2v)
+	bidx := uint64(tableLen-1) & h1(hash)
+	rootb := &table.buckets[bidx]
+
+	if !computeOnly {
+		// Fast lock-free lookup for LoadOrCompute before registering defer.
+		b := rootb
+		for {
+			metaw := atomic.LoadUint64(&b.meta)
+			markedw := markZeroBytes(metaw^h2w) & metaMask
+			for markedw != 0 {
+				idx := firstMarkedByteIndex(markedw)
+				eptr := atomic.LoadPointer(&b.entries[idx])
+				if eptr != nil {
+					e := (*entry[K, V])(eptr)
+					if e.key == key {
+						return e.value, true
+					}
+				}
+				markedw &= markedw - 1
+			}
+			bptr := atomic.LoadPointer(&b.next)
+			if bptr == nil {
+				break
+			}
+			b = (*bucketPadded)(bptr)
+		}
+	}
+
+	var lockedMu *sync.Mutex
+	defer func() {
+		if lockedMu != nil {
+			lockedMu.Unlock()
+		}
+	}()
+
+compute_attempt:
+	for first := true; ; first = false {
+		if !first {
+			emptyb = nil
+			emptyidx = 0
+			table = m.table.Load()
+			tableLen = len(table.buckets)
+			if m.intKey {
+				hash = hashUint64(table.intSeed, toUint64(key))
+			} else {
+				hash = maphash.Comparable(table.seed, key)
+			}
+			h2v = h2(hash)
+			h2w = broadcast(h2v)
+			bidx = uint64(tableLen-1) & h1(hash)
+			rootb = &table.buckets[bidx]
+		}
+
+		rootb.mu.Lock()
+		// The following two checks must go in reverse to what's
+		// in the resize method.
+		if seq := resizeSeq(m.resizeCtl.Load()); seq&1 == 1 {
+			// Resize is in progress. Help with the transfer, then go for another attempt.
+			rootb.mu.Unlock()
+			m.helpResize(seq)
+			continue compute_attempt
+		}
+		if m.newerTableExists(table) {
+			// Someone resized the table. Go for another attempt.
+			rootb.mu.Unlock()
+			continue compute_attempt
+		}
+		b := rootb
+		for {
+			metaw := b.meta
+			markedw := markZeroBytes(metaw^h2w) & metaMask
+			for markedw != 0 {
+				idx := firstMarkedByteIndex(markedw)
+				eptr := b.entries[idx]
+				if eptr != nil {
+					e := (*entry[K, V])(eptr)
+					if e.key == key {
+						// In-place update/delete.
+						// We get a copy of the value via an interface{} on each call,
+						// thus the live value pointers are unique. Otherwise atomic
+						// snapshot won't be correct in case of multiple Store calls
+						// using the same value.
+						oldv := e.value
+						lockedMu = &rootb.mu
+						newv, op := valueFn(oldv, true)
+						lockedMu = nil
+						switch op {
+						case DeleteOp:
+							// Deletion.
+							// First we update the hash, then the entry.
+							newmetaw := setByte(metaw, 0, idx)
+							atomic.StoreUint64(&b.meta, newmetaw)
+							atomic.StorePointer(&b.entries[idx], nil)
+							rootb.mu.Unlock()
+							table.addSize(bidx, -1)
+							// Might need to shrink the table if we left bucket empty.
+							if newmetaw == 0 {
+								m.resize(table, mapShrinkHint)
+							}
+							return oldv, !computeOnly
+						case UpdateOp:
+							newe := new(entry[K, V])
+							newe.key = key
+							newe.value = newv
+							atomic.StorePointer(&b.entries[idx], unsafe.Pointer(newe))
+						case CancelOp:
+							newv = oldv
+						}
+						rootb.mu.Unlock()
+						if computeOnly {
+							// Compute expects the new value to be returned.
+							return newv, true
+						}
+						// LoadOrCompute expects the existing value to be returned.
+						return oldv, true
+					}
+				}
+				markedw &= markedw - 1
+			}
+			if emptyb == nil {
+				// Search for empty entries (up to 5 per bucket).
+				emptyw := ^metaw & occupiedMetaMasked
+				if emptyw != 0 {
+					idx := firstMarkedByteIndex(emptyw)
+					emptyb = b
+					emptyidx = idx
+				}
+			}
+			if b.next == nil {
+				if emptyb != nil {
+					// Insertion into an existing bucket.
+					var zeroV V
+					lockedMu = &rootb.mu
+					newValue, op := valueFn(zeroV, false)
+					lockedMu = nil
+					switch op {
+					case DeleteOp, CancelOp:
+						rootb.mu.Unlock()
+						return zeroV, false
+					default:
+						newe := new(entry[K, V])
+						newe.key = key
+						newe.value = newValue
+						// First we update meta, then the entry.
+						atomic.StoreUint64(&emptyb.meta, setByte(emptyb.meta, h2v, emptyidx))
+						atomic.StorePointer(&emptyb.entries[emptyidx], unsafe.Pointer(newe))
+						rootb.mu.Unlock()
+						table.addSize(bidx, 1)
+						return newValue, computeOnly
+					}
+				}
+				growThreshold := float64(tableLen) * entriesPerMapBucket * mapLoadFactor
+				if table.sumSize() > int64(growThreshold) {
+					// Need to grow the table. Then go for another attempt.
+					rootb.mu.Unlock()
+					m.resize(table, mapGrowHint)
+					continue compute_attempt
+				}
+				// Insertion into a new bucket.
+				var zeroV V
+				lockedMu = &rootb.mu
+				newValue, op := valueFn(zeroV, false)
+				lockedMu = nil
+				switch op {
+				case DeleteOp, CancelOp:
+					rootb.mu.Unlock()
+					return zeroV, false
+				default:
+					// Create and append a bucket.
+					newb := new(bucketPadded)
+					newb.meta = setByte(0, h2v, 0)
+					newe := new(entry[K, V])
+					newe.key = key
+					newe.value = newValue
+					newb.entries[0] = unsafe.Pointer(newe)
+					atomic.StorePointer(&b.next, unsafe.Pointer(newb))
+					rootb.mu.Unlock()
+					table.addSize(bidx, 1)
+					return newValue, computeOnly
+				}
+			}
+			b = (*bucketPadded)(b.next)
+		}
+	}
+}
+
+// doComputeUnsafe is a defer-free variant of doCompute for internal
+// callbacks (LoadOrStore, LoadAndStore, LoadAndDelete) that cannot
+// panic or call runtime.Goexit.
+func (m *Map[K, V]) doComputeUnsafe(
+	key K,
+	valueFn func(oldValue V, loaded bool) (V, ComputeOp),
+	loadOp loadOp,
 ) (V, bool) {
 	for {
 	compute_attempt:
@@ -778,13 +979,7 @@ func (m *Map[K, V]) doCompute(
 						// snapshot won't be correct in case of multiple Store calls
 						// using the same value.
 						oldv := e.value
-						var newv V
-						var op ComputeOp
-						if userFn {
-							newv, op = callLocked(&rootb.mu, valueFn, oldv, true)
-						} else {
-							newv, op = valueFn(oldv, true)
-						}
+						newv, op := valueFn(oldv, true)
 						switch op {
 						case DeleteOp:
 							// Deletion.
@@ -798,21 +993,15 @@ func (m *Map[K, V]) doCompute(
 							if newmetaw == 0 {
 								m.resize(table, mapShrinkHint)
 							}
-							return oldv, !computeOnly
+							return oldv, true
 						case UpdateOp:
 							newe := new(entry[K, V])
 							newe.key = key
 							newe.value = newv
 							atomic.StorePointer(&b.entries[idx], unsafe.Pointer(newe))
-						case CancelOp:
-							newv = oldv
 						}
 						rootb.mu.Unlock()
-						if computeOnly {
-							// Compute expects the new value to be returned.
-							return newv, true
-						}
-						// LoadAndStore expects the old value to be returned.
+						// LoadOrStore and LoadAndStore expect the old value to be returned.
 						return oldv, true
 					}
 				}
@@ -831,13 +1020,7 @@ func (m *Map[K, V]) doCompute(
 				if emptyb != nil {
 					// Insertion into an existing bucket.
 					var zeroV V
-					var newValue V
-					var op ComputeOp
-					if userFn {
-						newValue, op = callLocked(&rootb.mu, valueFn, zeroV, false)
-					} else {
-						newValue, op = valueFn(zeroV, false)
-					}
+					newValue, op := valueFn(zeroV, false)
 					switch op {
 					case DeleteOp, CancelOp:
 						rootb.mu.Unlock()
@@ -851,7 +1034,7 @@ func (m *Map[K, V]) doCompute(
 						atomic.StorePointer(&emptyb.entries[emptyidx], unsafe.Pointer(newe))
 						rootb.mu.Unlock()
 						table.addSize(bidx, 1)
-						return newValue, computeOnly
+						return newValue, false
 					}
 				}
 				growThreshold := float64(tableLen) * entriesPerMapBucket * mapLoadFactor
@@ -863,13 +1046,7 @@ func (m *Map[K, V]) doCompute(
 				}
 				// Insertion into a new bucket.
 				var zeroV V
-				var newValue V
-				var op ComputeOp
-				if userFn {
-					newValue, op = callLocked(&rootb.mu, valueFn, zeroV, false)
-				} else {
-					newValue, op = valueFn(zeroV, false)
-				}
+				newValue, op := valueFn(zeroV, false)
 				switch op {
 				case DeleteOp, CancelOp:
 					rootb.mu.Unlock()
@@ -885,31 +1062,12 @@ func (m *Map[K, V]) doCompute(
 					atomic.StorePointer(&b.next, unsafe.Pointer(newb))
 					rootb.mu.Unlock()
 					table.addSize(bidx, 1)
-					return newValue, computeOnly
+					return newValue, false
 				}
 			}
 			b = (*bucketPadded)(b.next)
 		}
 	}
-}
-
-// callLocked calls fn while mu is held. If fn panics or calls
-// runtime.Goexit, mu is unlocked, so that the bucket doesn't stay locked.
-func callLocked[V any](
-	mu *sync.Mutex,
-	fn func(oldValue V, loaded bool) (V, ComputeOp),
-	oldv V,
-	loaded bool,
-) (newv V, op ComputeOp) {
-	ok := false
-	defer func() {
-		if !ok {
-			mu.Unlock()
-		}
-	}()
-	newv, op = fn(oldv, loaded)
-	ok = true
-	return newv, op
 }
 
 func (m *Map[K, V]) newerTableExists(table *mapTable[K, V]) bool {
@@ -1371,8 +1529,22 @@ func (m *Map[K, V]) AllRelaxed() iter.Seq2[K, V] {
 func (m *Map[K, V]) DeleteMatching(f func(key K, value V) (delete, stop bool)) int {
 	var totalDeleted int
 	var anyBucketEmptied bool
+	var (
+		table         *mapTable[K, V]
+		lockedMu      *sync.Mutex
+		lockedBidx    uint64
+		bucketDeleted int
+	)
+	defer func() {
+		if lockedMu != nil {
+			lockedMu.Unlock()
+			if bucketDeleted > 0 {
+				table.addSize(lockedBidx, -bucketDeleted)
+			}
+		}
+	}()
 delete_loop_attempt:
-	table := m.table.Load()
+	table = m.table.Load()
 	for bidx := range table.buckets {
 		rootb := &table.buckets[bidx]
 		rootb.mu.Lock()
@@ -1390,7 +1562,9 @@ delete_loop_attempt:
 			goto delete_loop_attempt
 		}
 
-		var bucketDeleted int
+		lockedBidx = uint64(bidx)
+		bucketDeleted = 0
+		lockedMu = &rootb.mu
 		b := rootb
 		for {
 			for i := range entriesPerMapBucket {
@@ -1410,6 +1584,7 @@ delete_loop_attempt:
 						}
 					}
 					if stop {
+						lockedMu = nil
 						rootb.mu.Unlock()
 						totalDeleted += bucketDeleted
 						if bucketDeleted > 0 {
@@ -1427,6 +1602,7 @@ delete_loop_attempt:
 			}
 			b = (*bucketPadded)(b.next)
 		}
+		lockedMu = nil
 		rootb.mu.Unlock()
 		if bucketDeleted > 0 {
 			totalDeleted += bucketDeleted

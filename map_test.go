@@ -2381,7 +2381,7 @@ func TestToPlainMap(t *testing.T) {
 	}
 }
 
-func TestMapComputePanicReleasesLock(t *testing.T) {
+func TestMapCallbackPanicReleasesLock(t *testing.T) {
 	const panicVal = "at the disco"
 
 	expectPanic := func(t *testing.T, fn func()) {
@@ -2568,6 +2568,53 @@ func TestMapComputePanicReleasesLock(t *testing.T) {
 			if stats := m.Stats(); stats.TotalBuckets != stats.RootBuckets+1 {
 				t.Fatalf("expected overflow bucket after follow-up Compute, got %d total vs %d root", stats.TotalBuckets, stats.RootBuckets)
 			}
+		})
+
+		t.Run("DeleteMatching/no-deletions/"+mode.name, func(t *testing.T) {
+			m := NewMap[string, int]()
+			m.Store("k", 1)
+
+			mode.run(t, func() {
+				m.DeleteMatching(func(key string, val int) (del, stop bool) {
+					mode.abort()
+					return false, false
+				})
+			})
+
+			if size := m.Size(); size != 1 {
+				t.Fatalf("got size %d, expected 1", size)
+			}
+			assertBucketUnlocked(t, m, "k", 2)
+		})
+
+		t.Run("DeleteMatching/after-partial-bucket-delete/"+mode.name, func(t *testing.T) {
+			m := NewMap[string, int]()
+			overflowKey := fillBucket(t, m)
+			m.Store(overflowKey, EntriesPerMapBucket)
+			if stats := m.Stats(); stats.TotalBuckets != stats.RootBuckets+1 {
+				t.Fatalf("expected 1 overflow bucket, got %d total vs %d root", stats.TotalBuckets, stats.RootBuckets)
+			}
+
+			seen := 0
+			var abortedKey string
+			var abortedVal int
+			mode.run(t, func() {
+				m.DeleteMatching(func(key string, val int) (del, stop bool) {
+					seen++
+					if seen <= EntriesPerMapBucket {
+						return true, false
+					}
+					abortedKey = key
+					abortedVal = val
+					mode.abort()
+					return false, false
+				})
+			})
+
+			if size := m.Size(); size != 1 {
+				t.Fatalf("got size %d, expected 1", size)
+			}
+			assertBucketUnlocked(t, m, abortedKey, abortedVal+1)
 		})
 	}
 }
