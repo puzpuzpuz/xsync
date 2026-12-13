@@ -3,23 +3,47 @@
 
 # xsync
 
-Concurrent data structures for Go. Aims to provide more scalable alternatives for some of the data structures from the standard `sync` package, but not only.
-
-Apart from direct library dependencies, `xsync` data structures can also be met in-code in other libraries like [Otter](https://github.com/maypok86/otter/blob/8c526307556486ea0337280a4211135720bc29cc/internal/hashmap/map.go) caching library.
+Zero-dependency, generic concurrent data structures for Go. Aims to provide more scalable, cache-friendly alternatives to primitives from the standard `sync` package and channels.
 
 Covered with concurrent stress tests following the approach described [here](https://puzpuzpuz.dev/testing-concurrent-code-for-fun-and-profit).
 
+## At a Glance
+
+| Type | Replaces / Complements | Best For |
+| --- | --- | --- |
+| [`Map`](#map) | `sync.Map`, `sync.RWMutex` + `map` | High-throughput generic concurrent hash map (`Compute`, `LoadOrCompute`, `DeleteMatching`, `Size`, `All`, `RangeRelaxed`) |
+| [`Counter`](#counter) | `atomic.Int64` | High-contention `int64` counters updated concurrently by many goroutines (`LongAdder`-style striped counter) |
+| [`RBMutex`](#rbmutex) | `sync.RWMutex` | Heavily read-biased critical sections on multicore machines (BRAVO algorithm) |
+| [`MPMCQueue`](#mpmcqueue) | Buffered `chan` | Bounded multi-producer, multi-consumer ring buffer scaling across many cores |
+| [`SPSCQueue`](#spscqueue) | Buffered `chan` | Low-latency bounded single-producer, single-consumer ring buffer |
+| [`UMPSCQueue`](#umpscqueue) | Unbounded `chan` | Unbounded multi-producer, single-consumer queue for bursty workloads where producers must not block |
+
 ## Benchmarks
 
-Benchmark results may be found [here](BENCHMARKS.md). I'd like to thank [@felixge](https://github.com/felixge) who kindly ran the benchmarks on a beefy multicore machine.
+For an up-to-date comparison of `xsync.Map` against Go's redesigned `HashTrieMap`-based `sync.Map` (introduced in Go 1.24) and `sync.RWMutex` + built-in `map` — including Go 1.27.5 benchmarks across integer and string keys, working-set sizes (`16`–`100,000`), concurrent `Range`, live heap footprint, API differences, and trade-offs — see **[`xsync.Map` vs. `sync.Map`](SYNC_MAP_COMPARISON.md)**:
 
-For an up-to-date comparison of `xsync.Map` against Go's redesigned `HashTrieMap`-based `sync.Map` (introduced in Go 1.24) — including Go 1.27 benchmarks, API differences, and pros/cons — see [`xsync.Map` vs. `sync.Map`](SYNC_MAP_COMPARISON.md).
+- **Point operations (`Load` / `Store` / `Delete`):** `xsync.Map` is **1.3x–2.4x faster** than `sync.Map` on string keys (geomean **1.57x**) and **1.6x–2.6x faster** on integer keys (geomean **1.89x**), widening to **2.0x–2.2x** on 100k-entry reads, with **~3x–4x fewer write allocations** (`B/op`).
+- **Live heap memory:** `sync.Map` wins on empty/tiny maps (48 B vs. ~3.0 KB empty; 1.7–2.0 KB vs. 3.3–3.4 KB at 16 entries), while `xsync.Map` uses **2.2x–3.2x less live heap** for populated maps (3.9–4.7 MB vs. 12.6–13.4 MB at 100k entries).
+- **Concurrent iteration:** Lock-free `sync.Map.Range` scales better than bucket-locked `xsync.Map.Range` at 4–24 CPUs, while lock-free `xsync.Map.RangeRelaxed` is **2.2x–2.6x faster** than `sync.Map.Range` at all core counts.
+- **vs. `sync.RWMutex` + `map`:** `RWMutex` + `map` is competitive at 1 CPU, but degrades sharply at 2–24 CPUs (up to **19.4x slower** than `xsync.Map` on string reads at 24 CPUs).
+
+Historical 64-core multicore scaling benchmarks (xsync v2.3.1 on Go 1.19, covering `Counter`, `RBMutex`, `MPMCQueue`, and `Map`) may be found in [BENCHMARKS.md](BENCHMARKS.md). I'd like to thank [@felixge](https://github.com/felixge) who kindly ran those benchmarks on a beefy multicore machine.
 
 Also, a non-scientific, unfair benchmark comparing Java's [j.u.c.ConcurrentHashMap](https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/concurrent/ConcurrentHashMap.html) and `xsync.Map` is available [here](https://puzpuzpuz.dev/concurrent-map-in-go-vs-java-yet-another-meaningless-benchmark).
 
+## Adoption
+
+`xsync` is used in production Go projects including [Datadog `dd-trace-go`](https://github.com/DataDog/dd-trace-go), [MinIO](https://github.com/minio/minio), and [`kcp-go`](https://github.com/xtaci/kcp-go). Apart from direct library dependencies, `xsync` data structures can also be met in-code in other libraries like the [Otter](https://github.com/maypok86/otter/blob/8c526307556486ea0337280a4211135720bc29cc/internal/hashmap/map.go) caching library.
+
 ## Usage
 
-The latest xsync major version is v4, so `/v4` suffix should be used when importing the library:
+Install the latest major version (`v4`):
+
+```bash
+go get github.com/puzpuzpuz/xsync/v4
+```
+
+Import it with the `/v4` suffix:
 
 ```go
 import (
@@ -27,32 +51,15 @@ import (
 )
 ```
 
-Minimal required Golang version is 1.24.
+Minimal required Go version is **1.24**. The module has **zero external dependencies**.
 
 *Note for pre-v4 users*: the main change between v3 and v4 is removal of non-generic data structures and some improvements in `Map` API. The old `*Of` types are kept as type aliases for the renamed data structures to simplify the migration, e.g. `MapOf` is an alias for `Map`. While the API has some breaking changes, the migration should be trivial: see [Migrating from xsync v3](https://pkg.go.dev/github.com/puzpuzpuz/xsync/v4#hdr-Migrating_from_xsync_v3) in the package documentation for the list of changes.
 
 All data structures must be created with their `New*` functions and must not be copied after first use. Apart from `RBMutex`, their zero values are not usable. Most methods of a zero `Map`, `Counter` or queue panic, but some don't: for example, `TryDequeue` of a zero `SPSCQueue` always reports an empty queue.
 
-### Counter
-
-A `Counter` is a striped `int64` counter inspired by the `j.u.c.a.LongAdder` class from the Java standard library.
-
-```go
-c := xsync.NewCounter()
-// increment and decrement the counter
-c.Inc()
-c.Dec()
-// add an arbitrary delta
-c.Add(10)
-// read the current value
-v := c.Value()
-```
-
-Works better in comparison with a single atomically updated `int64` counter in high contention scenarios.
-
 ### Map
 
-A `Map` is like a concurrent hash table-based map. It follows the interface of `sync.Map` with a number of valuable extensions like `Compute` or `Size`. See [`xsync.Map` vs. `sync.Map`](SYNC_MAP_COMPARISON.md) for a detailed performance, API, and trade-off comparison against modern Go's `HashTrieMap`-based `sync.Map`.
+A `Map` is a concurrent hash table-based map. It follows the interface of `sync.Map` with a number of valuable extensions like `Compute`, `LoadOrCompute`, `DeleteMatching`, `Size`, and `All`. See [`xsync.Map` vs. `sync.Map`](SYNC_MAP_COMPARISON.md) for a detailed performance, memory, API, and trade-off comparison against modern Go's `HashTrieMap`-based `sync.Map`.
 
 ```go
 m := xsync.NewMap[string, string]()
@@ -86,13 +93,13 @@ The functions passed to `Compute`, `LoadOrCompute` and `DeleteMatching` are call
 
 `Map` uses a modified version of Cache-Line Hash Table (CLHT) data structure: https://github.com/LPD-EPFL/CLHT
 
-CLHT is built around the idea of organizing the hash table in cache-line-sized buckets, so that on all modern CPUs update operations complete with minimal cache-line transfer. Also, `Get` operations are obstruction-free and involve no writes to shared memory, hence no mutexes or any other sort of locks. Due to this design, in all considered scenarios `Map` outperforms `sync.Map`. `Map` also uses cooperative parallel rehashing: this means that the goroutines executing write operations may participate in a concurrent rehashing instead of waiting for it to finish.
+CLHT is built around the idea of organizing the hash table in cache-line-sized buckets, so that on all modern CPUs update operations complete with minimal cache-line transfer. Also, `Load` operations are obstruction-free and involve no writes to shared memory, hence no mutexes or any other sort of locks. Due to this design, in all considered point-operation scenarios `Map` outperforms `sync.Map`. `Map` also uses cooperative parallel rehashing: this means that the goroutines executing write operations may participate in a concurrent rehashing instead of waiting for it to finish.
 
 Apart from CLHT, `Map` borrows ideas from Java's `j.u.c.ConcurrentHashMap` (immutable K/V pair structs instead of atomic snapshots) and C++'s `absl::flat_hash_map` a.k.a. SwissTable (meta memory and SWAR-based lookups).
 
-`Map` uses the built-in Golang's hash function which has DDOS protection. It uses `maphash.Comparable` as the default hash function. This means that each map instance gets its own seed number and the hash function uses that seed for hash code calculation.
+`Map` uses the built-in Go hash function which has DDOS protection. It uses `maphash.Comparable` as the default hash function (with an inline fast path for integer keys). This means that each map instance gets its own seed number and the hash function uses that seed for hash code calculation.
 
-Besides the `Range` and `All` methods available for map iteration, there is also `ToPlainMap` utility function to convert a `Map` to a built-in Go's `map`:
+Besides the `Range` and `All` methods available for map iteration, there is also `ToPlainMap` utility function to convert a `Map` to a built-in Go `map`:
 
 ```go
 m := xsync.NewMap[int, int]()
@@ -117,45 +124,63 @@ m.RangeRelaxed(func(key int, value int) bool {
 })
 ```
 
-### UMPSCQueue
+### Counter
 
-A `UMPSCQueue` is an unbounded multi-producer single-consumer concurrent queue. This means that multiple goroutines can publish items to the queue while not more than a single goroutine must be consuming those items. Unlike bounded queues, this one puts no limit to the queue capacity.
-
-```go
-q := xsync.NewUMPSCQueue[string]()
-// producer inserts an item into the queue; doesn't block
-// safe to invoke from multiple goroutines
-q.Enqueue("bar")
-// consumer obtains an item from the queue; blocks if the queue is empty
-// must be called from a single goroutine
-item := q.Dequeue() // string
-```
-
-`Dequeue` can't be interrupted: there is no way to close the queue. To stop the consumer goroutine, enqueue a special item that tells it to exit.
-
-`UMPSCQueue` is meant to serve as a replacement for a channel. However, crucially, it has infinite capacity. This is a very bad idea in many cases as it means that it never exhibits backpressure. In other words, if nothing is consuming elements from the queue, it will eventually consume all available memory and crash the process. However, there are also cases where this is desired behavior as it means the queue will dynamically allocate more memory to store temporary bursts, allowing producers to never block while the consumer catches up.
-
-The backing data structure is represented as a singly linked list of large segments. Each segment is a slice of `T` along with a corresponding `sync.WaitGroup` for each index. Producers use an atomic counter to determine the unique index in the segment where they will write their value, and mark the corresponding wait group as done after having written the value. The consumer simply keeps track of the index it wants to read and waits for the corresponding wait group to complete. Neither operation acquires a lock and therefore performs quite well under highly contentious loads.
-
-Note however that because no locks are acquired, it is unsafe for multiple goroutines to consume from the queue. Consumers must explicitly synchronize between themselves. This allows setups with a single consumer to never acquire a lock, significantly speeding up consumption.
-
-### SPSCQueue
-
-A `SPSCQueue` is a bounded single-producer single-consumer concurrent queue. This means that not more than a single goroutine must be publishing items to the queue while not more than a single goroutine must be consuming those items.
+A `Counter` is a striped `int64` counter inspired by the `j.u.c.a.LongAdder` class from the Java standard library.
 
 ```go
-q := xsync.NewSPSCQueue[string](1024)
-// producer inserts an item into the queue
-// optimistic insertion attempt; doesn't block
-inserted := q.TryEnqueue("bar")
-// consumer obtains an item from the queue
-// optimistic obtain attempt; doesn't block
-item, ok := q.TryDequeue() // string
+c := xsync.NewCounter()
+// increment and decrement the counter
+c.Inc()
+c.Dec()
+// add an arbitrary delta
+c.Add(10)
+// read the current value
+v := c.Value()
 ```
 
-The queue is based on the data structure from this [article](https://rigtorp.se/ringbuffer). The idea is to reduce the CPU cache coherency traffic by keeping cached copies of read and write indexes used by producer and consumer respectively.
+Works better in comparison with a single atomically updated `int64` counter in high contention scenarios.
 
-Make sure to implement proper back-off strategy to handle failed optimistic operation attempts. The most basic back-off would be calling `runtime.Gosched()`.
+### RBMutex
+
+A `RBMutex` is a reader-biased reader/writer mutual exclusion lock. The lock can be held by many readers or a single writer.
+
+```go
+mu := xsync.NewRBMutex()
+// reader lock calls return a token
+t := mu.RLock()
+// the token must be later used to unlock the mutex
+mu.RUnlock(t)
+// writer locks are the same as in sync.RWMutex
+mu.Lock()
+mu.Unlock()
+```
+
+Make sure to create the mutex with `NewRBMutex`: the zero value is a valid mutex, but its readers never take the fast path, so it's no faster than `sync.RWMutex`. The token returned by `RLock` may be `nil`; pass it to `RUnlock` anyway.
+
+`RBMutex` is based on a modified version of BRAVO (Biased Locking for Reader-Writer Locks) algorithm: https://arxiv.org/pdf/1810.01553.pdf
+
+The idea of the algorithm is to build on top of an existing reader-writer mutex and introduce a fast path for readers. On the fast path, reader lock attempts are sharded over an internal array based on the reader identity (a token in the case of Go). This means that readers do not contend over a single atomic counter like it's done in, say, `sync.RWMutex` allowing for better scalability in terms of cores.
+
+Hence, by design `RBMutex` is a specialized mutex for scenarios, such as caches, where the vast majority of locks are acquired by readers and write lock acquire attempts are infrequent. In such scenarios, `RBMutex` should perform better than `sync.RWMutex` on large multicore machines.
+
+`RBMutex` extends `sync.RWMutex` internally and uses it as the "reader bias disabled" fallback, so the same semantics apply. The only noticeable difference is in the reader tokens returned from the `RLock`/`RUnlock` methods.
+
+Apart from blocking methods, `RBMutex` also has methods for optimistic locking:
+
+```go
+mu := xsync.NewRBMutex()
+if locked, t := mu.TryRLock(); locked {
+	// critical reader section...
+	mu.RUnlock(t)
+}
+if mu.TryLock() {
+	// critical writer section...
+	mu.Unlock()
+}
+```
+
+Call `RUnlock` only after a successful `TryRLock`. The token of a successful call may be `nil`, so check the returned flag, not the token.
 
 ### MPMCQueue
 
@@ -190,45 +215,45 @@ for !q.TryEnqueue("bar") {
 }
 ```
 
-### RBMutex
+### SPSCQueue
 
-A `RBMutex` is a reader-biased reader/writer mutual exclusion lock. The lock can be held by many readers or a single writer.
+A `SPSCQueue` is a bounded single-producer single-consumer concurrent queue. This means that not more than a single goroutine must be publishing items to the queue while not more than a single goroutine must be consuming those items.
 
 ```go
-mu := xsync.NewRBMutex()
-// reader lock calls return a token
-t := mu.RLock()
-// the token must be later used to unlock the mutex
-mu.RUnlock(t)
-// writer locks are the same as in sync.RWMutex
-mu.Lock()
-mu.Unlock()
+q := xsync.NewSPSCQueue[string](1024)
+// producer inserts an item into the queue
+// optimistic insertion attempt; doesn't block
+inserted := q.TryEnqueue("bar")
+// consumer obtains an item from the queue
+// optimistic obtain attempt; doesn't block
+item, ok := q.TryDequeue() // string
 ```
 
-Make sure to create the mutex with `NewRBMutex`: the zero value is a valid mutex, but its readers never take the fast path, so it's no faster than `sync.RWMutex`. The token returned by `RLock` may be `nil`; pass it to `RUnlock` anyway.
+The queue is based on the data structure from this [article](https://rigtorp.se/ringbuffer). The idea is to reduce the CPU cache coherency traffic by keeping cached copies of read and write indexes used by producer and consumer respectively.
 
-`RBMutex` is based on a modified version of BRAVO (Biased Locking for Reader-Writer Locks) algorithm: https://arxiv.org/pdf/1810.01553.pdf
+Make sure to implement proper back-off strategy to handle failed optimistic operation attempts. The most basic back-off would be calling `runtime.Gosched()`.
 
-The idea of the algorithm is to build on top of an existing reader-writer mutex and introduce a fast path for readers. On the fast path, reader lock attempts are sharded over an internal array based on the reader identity (a token in the case of Golang). This means that readers do not contend over a single atomic counter like it's done in, say, `sync.RWMutex` allowing for better scalability in terms of cores.
+### UMPSCQueue
 
-Hence, by the design `RBMutex` is a specialized mutex for scenarios, such as caches, where the vast majority of locks are acquired by readers and write lock acquire attempts are infrequent. In such scenarios, `RBMutex` should perform better than the `sync.RWMutex` on large multicore machines.
+A `UMPSCQueue` is an unbounded multi-producer single-consumer concurrent queue. This means that multiple goroutines can publish items to the queue while not more than a single goroutine must be consuming those items. Unlike bounded queues, this one puts no limit to the queue capacity.
 
-`RBMutex` extends `sync.RWMutex` internally and uses it as the "reader bias disabled" fallback, so the same semantics apply. The only noticeable difference is in the reader tokens returned from the `RLock`/`RUnlock` methods.
-
-Apart from blocking methods, `RBMutex` also has methods for optimistic locking:
 ```go
-mu := xsync.NewRBMutex()
-if locked, t := mu.TryRLock(); locked {
-	// critical reader section...
-	mu.RUnlock(t)
-}
-if mu.TryLock() {
-	// critical writer section...
-	mu.Unlock()
-}
+q := xsync.NewUMPSCQueue[string]()
+// producer inserts an item into the queue; doesn't block
+// safe to invoke from multiple goroutines
+q.Enqueue("bar")
+// consumer obtains an item from the queue; blocks if the queue is empty
+// must be called from a single goroutine
+item := q.Dequeue() // string
 ```
 
-Call `RUnlock` only after a successful `TryRLock`. The token of a successful call may be `nil`, so check the returned flag, not the token.
+`Dequeue` can't be interrupted: there is no way to close the queue. To stop the consumer goroutine, enqueue a special item that tells it to exit.
+
+`UMPSCQueue` is meant to serve as a replacement for a channel. However, crucially, it has infinite capacity. This is a very bad idea in many cases as it means that it never exhibits backpressure. In other words, if nothing is consuming elements from the queue, it will eventually consume all available memory and crash the process. However, there are also cases where this is desired behavior as it means the queue will dynamically allocate more memory to store temporary bursts, allowing producers to never block while the consumer catches up.
+
+The backing data structure is represented as a singly linked list of large segments. Each segment is a slice of `T` along with a corresponding `sync.WaitGroup` for each index. Producers use an atomic counter to determine the unique index in the segment where they will write their value, and mark the corresponding wait group as done after having written the value. The consumer simply keeps track of the index it wants to read and waits for the corresponding wait group to complete. Neither operation acquires a lock and therefore performs quite well under highly contentious loads.
+
+Note however that because no locks are acquired, it is unsafe for multiple goroutines to consume from the queue. Consumers must explicitly synchronize between themselves. This allows setups with a single consumer to never acquire a lock, significantly speeding up consumption.
 
 ## License
 
