@@ -13,6 +13,8 @@ Covered with concurrent stress tests following the approach described [here](htt
 
 Benchmark results may be found [here](BENCHMARKS.md). I'd like to thank [@felixge](https://github.com/felixge) who kindly ran the benchmarks on a beefy multicore machine.
 
+For an up-to-date comparison of `xsync.Map` against Go's redesigned `HashTrieMap`-based `sync.Map` (introduced in Go 1.24) — including Go 1.27 benchmarks, API differences, and pros/cons — see [`xsync.Map` vs. `sync.Map`](SYNC_MAP_COMPARISON.md).
+
 Also, a non-scientific, unfair benchmark comparing Java's [j.u.c.ConcurrentHashMap](https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/concurrent/ConcurrentHashMap.html) and `xsync.Map` is available [here](https://puzpuzpuz.dev/concurrent-map-in-go-vs-java-yet-another-meaningless-benchmark).
 
 ## Usage
@@ -50,7 +52,7 @@ Works better in comparison with a single atomically updated `int64` counter in h
 
 ### Map
 
-A `Map` is like a concurrent hash table-based map. It follows the interface of `sync.Map` with a number of valuable extensions like `Compute` or `Size`.
+A `Map` is like a concurrent hash table-based map. It follows the interface of `sync.Map` with a number of valuable extensions like `Compute` or `Size`. See [`xsync.Map` vs. `sync.Map`](SYNC_MAP_COMPARISON.md) for a detailed performance, API, and trade-off comparison against modern Go's `HashTrieMap`-based `sync.Map`.
 
 ```go
 m := xsync.NewMap[string, string]()
