@@ -2711,6 +2711,106 @@ func BenchmarkMap_WarmUp(b *testing.B) {
 	}
 }
 
+func BenchmarkMapStandard_NoWarmUp(b *testing.B) {
+	for _, bc := range benchmarkCases {
+		if bc.readPercentage == 100 {
+			// This benchmark doesn't make sense without a warm-up.
+			continue
+		}
+		b.Run(bc.name, func(b *testing.B) {
+			var m sync.Map
+			benchmarkMapStringKeys(b, func(k string) (int, bool) {
+				v, ok := m.Load(k)
+				if ok {
+					return v.(int), true
+				}
+				return 0, false
+			}, func(k string, v int) {
+				m.Store(k, v)
+			}, func(k string) {
+				m.Delete(k)
+			}, bc.readPercentage)
+		})
+	}
+}
+
+func BenchmarkMapStandard_WarmUp(b *testing.B) {
+	for _, bc := range benchmarkCases {
+		b.Run(bc.name, func(b *testing.B) {
+			var m sync.Map
+			for i := range benchmarkNumEntries {
+				m.Store(benchmarkKeyPrefix+strconv.Itoa(i), i)
+			}
+			b.ResetTimer()
+			benchmarkMapStringKeys(b, func(k string) (int, bool) {
+				v, ok := m.Load(k)
+				if ok {
+					return v.(int), true
+				}
+				return 0, false
+			}, func(k string, v int) {
+				m.Store(k, v)
+			}, func(k string) {
+				m.Delete(k)
+			}, bc.readPercentage)
+		})
+	}
+}
+
+func BenchmarkMapRWMutex_WarmUp(b *testing.B) {
+	for _, bc := range benchmarkCases {
+		b.Run(bc.name, func(b *testing.B) {
+			var mu sync.RWMutex
+			m := make(map[string]int, benchmarkNumEntries)
+			for i := range benchmarkNumEntries {
+				m[benchmarkKeyPrefix+strconv.Itoa(i)] = i
+			}
+			b.ResetTimer()
+			benchmarkMapStringKeys(b, func(k string) (int, bool) {
+				mu.RLock()
+				v, ok := m[k]
+				mu.RUnlock()
+				return v, ok
+			}, func(k string, v int) {
+				mu.Lock()
+				m[k] = v
+				mu.Unlock()
+			}, func(k string) {
+				mu.Lock()
+				delete(m, k)
+				mu.Unlock()
+			}, bc.readPercentage)
+		})
+	}
+}
+
+func benchmarkMapStringKeysN(
+	b *testing.B,
+	keys []string,
+	loadFn func(k string) (int, bool),
+	storeFn func(k string, v int),
+	deleteFn func(k string),
+	readPercentage int,
+) {
+	n := uint32(len(keys))
+	runParallel(b, func(pb *testing.PB) {
+		// convert percent to permille to support 99% case
+		storeThreshold := 10 * readPercentage
+		deleteThreshold := 10*readPercentage + ((1000 - 10*readPercentage) / 2)
+		for pb.Next() {
+			op := int(Cheaprand() % 1000)
+			i := int(Cheaprand() % n)
+			if op >= deleteThreshold {
+				deleteFn(keys[i])
+			} else if op >= storeThreshold {
+				storeFn(keys[i], i)
+			} else {
+				loadFn(keys[i])
+			}
+		}
+	})
+}
+
 func benchmarkMapStringKeys(
 	b *testing.B,
 	loadFn func(k string) (int, bool),
@@ -2718,22 +2818,88 @@ func benchmarkMapStringKeys(
 	deleteFn func(k string),
 	readPercentage int,
 ) {
-	runParallel(b, func(pb *testing.PB) {
-		// convert percent to permille to support 99% case
-		storeThreshold := 10 * readPercentage
-		deleteThreshold := 10*readPercentage + ((1000 - 10*readPercentage) / 2)
-		for pb.Next() {
-			op := int(Cheaprand() % 1000)
-			i := int(Cheaprand() % benchmarkNumEntries)
-			if op >= deleteThreshold {
-				deleteFn(benchmarkKeys[i])
-			} else if op >= storeThreshold {
-				storeFn(benchmarkKeys[i], i)
-			} else {
-				loadFn(benchmarkKeys[i])
-			}
+	benchmarkMapStringKeysN(b, benchmarkKeys, loadFn, storeFn, deleteFn, readPercentage)
+}
+
+var (
+	benchmarkSizingKeysMu sync.Mutex
+	benchmarkSizingKeys   []string
+)
+
+func getBenchmarkStringKeys(n int) []string {
+	benchmarkSizingKeysMu.Lock()
+	defer benchmarkSizingKeysMu.Unlock()
+	if len(benchmarkSizingKeys) < n {
+		keys := make([]string, n)
+		copy(keys, benchmarkSizingKeys)
+		for i := len(benchmarkSizingKeys); i < n; i++ {
+			keys[i] = benchmarkKeyPrefix + strconv.Itoa(i)
 		}
-	})
+		benchmarkSizingKeys = keys
+	}
+	return benchmarkSizingKeys[:n]
+}
+
+var benchmarkSizingCases = []struct {
+	name           string
+	readPercentage int
+}{
+	{"reads=100%", 100},
+	{"reads=90%", 90},
+	{"reads=75%", 75},
+}
+
+var benchmarkSizingEntries = []int{16, 1_000, 100_000}
+
+// BenchmarkMapSizing benchmarks xsync.Map[string, int] across small, medium,
+// and large working sets without WithPresize so both maps grow naturally.
+func BenchmarkMapSizing(b *testing.B) {
+	for _, numEntries := range benchmarkSizingEntries {
+		keys := getBenchmarkStringKeys(numEntries)
+		for _, bc := range benchmarkSizingCases {
+			b.Run("entries="+strconv.Itoa(numEntries)+"/"+bc.name, func(b *testing.B) {
+				m := NewMap[string, int]()
+				for i := range numEntries {
+					m.Store(strings.Clone(keys[i]), i)
+				}
+				b.ResetTimer()
+				benchmarkMapStringKeysN(b, keys, func(k string) (int, bool) {
+					return m.Load(k)
+				}, func(k string, v int) {
+					m.Store(k, v)
+				}, func(k string) {
+					m.Delete(k)
+				}, bc.readPercentage)
+			})
+		}
+	}
+}
+
+// BenchmarkMapStandardSizing mirrors BenchmarkMapSizing for sync.Map.
+func BenchmarkMapStandardSizing(b *testing.B) {
+	for _, numEntries := range benchmarkSizingEntries {
+		keys := getBenchmarkStringKeys(numEntries)
+		for _, bc := range benchmarkSizingCases {
+			b.Run("entries="+strconv.Itoa(numEntries)+"/"+bc.name, func(b *testing.B) {
+				var m sync.Map
+				for i := range numEntries {
+					m.Store(strings.Clone(keys[i]), i)
+				}
+				b.ResetTimer()
+				benchmarkMapStringKeysN(b, keys, func(k string) (int, bool) {
+					v, ok := m.Load(k)
+					if ok {
+						return v.(int), true
+					}
+					return 0, false
+				}, func(k string, v int) {
+					m.Store(k, v)
+				}, func(k string) {
+					m.Delete(k)
+				}, bc.readPercentage)
+			})
+		}
+	}
 }
 
 func BenchmarkMapInt_NoWarmUp(b *testing.B) {
@@ -2819,6 +2985,33 @@ func BenchmarkIntMapStandard_WarmUp(b *testing.B) {
 				m.Store(k, v)
 			}, func(k int) {
 				m.Delete(k)
+			}, bc.readPercentage)
+		})
+	}
+}
+
+func BenchmarkIntMapRWMutex_WarmUp(b *testing.B) {
+	for _, bc := range benchmarkCases {
+		b.Run(bc.name, func(b *testing.B) {
+			var mu sync.RWMutex
+			m := make(map[int]int, benchmarkNumEntries)
+			for i := range benchmarkNumEntries {
+				m[i] = i
+			}
+			b.ResetTimer()
+			benchmarkMapIntKeys(b, func(k int) (int, bool) {
+				mu.RLock()
+				v, ok := m[k]
+				mu.RUnlock()
+				return v, ok
+			}, func(k int, v int) {
+				mu.Lock()
+				m[k] = v
+				mu.Unlock()
+			}, func(k int) {
+				mu.Lock()
+				delete(m, k)
+				mu.Unlock()
 			}, bc.readPercentage)
 		})
 	}
@@ -2950,6 +3143,121 @@ func BenchmarkMapRangeRelaxed(b *testing.B) {
 			_ = foo
 		}
 	})
+}
+
+func BenchmarkMapStandardRange(b *testing.B) {
+	var m sync.Map
+	for i := range benchmarkNumEntries {
+		m.Store(benchmarkKeys[i], i)
+	}
+	b.ResetTimer()
+	runParallel(b, func(pb *testing.PB) {
+		foo := 0
+		for pb.Next() {
+			m.Range(func(key, value any) bool {
+				foo++
+				return true
+			})
+			_ = foo
+		}
+	})
+}
+
+func measureMapHeapBytes(numMaps int, build func() any) float64 {
+	runtime.GC()
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+
+	maps := make([]any, numMaps)
+	for i := range numMaps {
+		maps[i] = build()
+	}
+
+	runtime.GC()
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	runtime.KeepAlive(maps)
+
+	sliceBytes := uint64(numMaps) * uint64(unsafe.Sizeof(any(nil)))
+	if after.HeapAlloc <= before.HeapAlloc+sliceBytes {
+		return 0
+	}
+	return float64(after.HeapAlloc-before.HeapAlloc-sliceBytes) / float64(numMaps)
+}
+
+// BenchmarkMapMemoryFootprint measures live retained heap bytes per map after
+// GC for xsync.Map and sync.Map across empty, small, medium, and large maps.
+// Run with -benchtime=1x for a quick snapshot.
+func BenchmarkMapMemoryFootprint(b *testing.B) {
+	sizes := []struct {
+		entries int
+		numMaps int
+	}{
+		{0, 1000},
+		{16, 1000},
+		{1_000, 100},
+		{100_000, 4},
+	}
+
+	for _, s := range sizes {
+		keys := getBenchmarkStringKeys(s.entries)
+		sizeLabel := "entries=" + strconv.Itoa(s.entries)
+
+		b.Run("impl=xsync/key=string/"+sizeLabel, func(b *testing.B) {
+			for b.Loop() {
+				bytesPerMap := measureMapHeapBytes(s.numMaps, func() any {
+					m := NewMap[string, int]()
+					for i := range s.entries {
+						m.Store(keys[i], i)
+					}
+					return m
+				})
+				b.ReportMetric(bytesPerMap, "heap-B/map")
+			}
+			runtime.KeepAlive(keys)
+		})
+
+		b.Run("impl=std/key=string/"+sizeLabel, func(b *testing.B) {
+			for b.Loop() {
+				bytesPerMap := measureMapHeapBytes(s.numMaps, func() any {
+					var m sync.Map
+					for i := range s.entries {
+						m.Store(keys[i], i)
+					}
+					return &m
+				})
+				b.ReportMetric(bytesPerMap, "heap-B/map")
+			}
+			runtime.KeepAlive(keys)
+		})
+
+		b.Run("impl=xsync/key=int/"+sizeLabel, func(b *testing.B) {
+			for b.Loop() {
+				bytesPerMap := measureMapHeapBytes(s.numMaps, func() any {
+					m := NewMap[int, int]()
+					for i := range s.entries {
+						m.Store(i, i)
+					}
+					return m
+				})
+				b.ReportMetric(bytesPerMap, "heap-B/map")
+			}
+		})
+
+		b.Run("impl=std/key=int/"+sizeLabel, func(b *testing.B) {
+			for b.Loop() {
+				bytesPerMap := measureMapHeapBytes(s.numMaps, func() any {
+					var m sync.Map
+					for i := range s.entries {
+						m.Store(i, i)
+					}
+					return &m
+				})
+				b.ReportMetric(bytesPerMap, "heap-B/map")
+			}
+		})
+	}
 }
 
 // Benchmarks noop performance of Compute
