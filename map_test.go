@@ -2630,6 +2630,46 @@ func TestMapCallbackPanicReleasesLock(t *testing.T) {
 			}
 			assertBucketUnlocked(t, m, abortedKey, abortedVal+1)
 		})
+
+		t.Run("DeleteMatching/after-previous-bucket-delete/"+mode.name, func(t *testing.T) {
+			m := NewMap[string, int]()
+			var bucket0Keys []string
+			var bucket1Key string
+			for i := 0; len(bucket0Keys) < 2 || bucket1Key == ""; i++ {
+				k := "k" + strconv.Itoa(i)
+				switch MapBucketIndex(m, k) {
+				case 0:
+					if len(bucket0Keys) < 2 {
+						m.Store(k, len(bucket0Keys)+1)
+						bucket0Keys = append(bucket0Keys, k)
+					}
+				case 1:
+					if bucket1Key == "" {
+						m.Store(k, 10)
+						bucket1Key = k
+					}
+				}
+			}
+
+			mode.run(t, func() {
+				m.DeleteMatching(func(key string, val int) (del, stop bool) {
+					if key == bucket1Key {
+						mode.abort()
+					}
+					return true, false
+				})
+			})
+
+			if size := m.Size(); size != 1 {
+				t.Fatalf("got size %d, expected 1", size)
+			}
+			for _, k := range bucket0Keys {
+				if _, ok := m.Load(k); ok {
+					t.Fatalf("key %q should have been deleted", k)
+				}
+			}
+			assertBucketUnlocked(t, m, bucket1Key, 11)
+		})
 	}
 }
 
