@@ -594,8 +594,36 @@ func (m *Map[K, V]) LoadOrCompute(
 	key K,
 	valueFn func() (newValue V, cancel bool),
 ) (value V, loaded bool) {
-	if value, loaded = m.Load(key); loaded {
-		return value, true
+	table := m.table.Load()
+	var hash uint64
+	if m.intKey {
+		hash = hashUint64(table.intSeed, toUint64(key))
+	} else {
+		hash = maphash.Comparable(table.seed, key)
+	}
+	h1 := h1(hash)
+	h2w := broadcast(h2(hash))
+	bidx := uint64(len(table.buckets)-1) & h1
+	b := &table.buckets[bidx]
+	for {
+		metaw := atomic.LoadUint64(&b.meta)
+		markedw := markZeroBytes(metaw^h2w) & metaMask
+		for markedw != 0 {
+			idx := firstMarkedByteIndex(markedw)
+			eptr := atomic.LoadPointer(&b.entries[idx])
+			if eptr != nil {
+				e := (*entry[K, V])(eptr)
+				if e.key == key {
+					return e.value, true
+				}
+			}
+			markedw &= markedw - 1
+		}
+		bptr := atomic.LoadPointer(&b.next)
+		if bptr == nil {
+			break
+		}
+		b = (*bucketPadded)(bptr)
 	}
 	var computed bool
 	value, ok := m.doCompute(
@@ -611,6 +639,8 @@ func (m *Map[K, V]) LoadOrCompute(
 			}
 			return oldValue, CancelOp
 		},
+		table,
+		hash,
 	)
 	return value, ok && !computed
 }
@@ -666,7 +696,7 @@ func (m *Map[K, V]) Compute(
 	key K,
 	valueFn func(oldValue V, loaded bool) (newValue V, op ComputeOp),
 ) (actual V, ok bool) {
-	return m.doCompute(key, valueFn)
+	return m.doCompute(key, valueFn, nil, 0)
 }
 
 // LoadAndDelete deletes the value for a key, returning the previous
@@ -689,10 +719,14 @@ func (m *Map[K, V]) Delete(key K) {
 
 // doCompute executes a user-supplied valueFn under the bucket lock,
 // releasing the lock if valueFn panics or calls runtime.Goexit.
+// If table is non-nil, the first attempt reuses table and hash instead
+// of reloading the table and rehashing key.
 // Used by Compute and LoadOrCompute.
 func (m *Map[K, V]) doCompute(
 	key K,
 	valueFn func(oldValue V, loaded bool) (V, ComputeOp),
+	table *mapTable[K, V],
+	hash uint64,
 ) (V, bool) {
 	var lockedMu *sync.Mutex
 	defer func() {
@@ -706,14 +740,15 @@ func (m *Map[K, V]) doCompute(
 			emptyb   *bucketPadded
 			emptyidx int
 		)
-		table := m.table.Load()
-		tableLen := len(table.buckets)
-		var hash uint64
-		if m.intKey {
-			hash = hashUint64(table.intSeed, toUint64(key))
-		} else {
-			hash = maphash.Comparable(table.seed, key)
+		if table == nil {
+			table = m.table.Load()
+			if m.intKey {
+				hash = hashUint64(table.intSeed, toUint64(key))
+			} else {
+				hash = maphash.Comparable(table.seed, key)
+			}
 		}
+		tableLen := len(table.buckets)
 		h1 := h1(hash)
 		h2 := h2(hash)
 		h2w := broadcast(h2)
@@ -727,11 +762,13 @@ func (m *Map[K, V]) doCompute(
 			// Resize is in progress. Help with the transfer, then go for another attempt.
 			rootb.mu.Unlock()
 			m.helpResize(seq)
+			table = nil
 			goto compute_attempt
 		}
 		if m.newerTableExists(table) {
 			// Someone resized the table. Go for another attempt.
 			rootb.mu.Unlock()
+			table = nil
 			goto compute_attempt
 		}
 		b := rootb
@@ -793,6 +830,7 @@ func (m *Map[K, V]) doCompute(
 						// Need to grow the table. Then go for another attempt.
 						rootb.mu.Unlock()
 						m.resize(table, mapGrowHint)
+						table = nil
 						goto compute_attempt
 					}
 				}
@@ -914,10 +952,6 @@ func (m *Map[K, V]) doComputeUnsafe(
 					e := (*entry[K, V])(eptr)
 					if e.key == key {
 						// In-place update/delete.
-						// We get a copy of the value via an interface{} on each call,
-						// thus the live value pointers are unique. Otherwise atomic
-						// snapshot won't be correct in case of multiple Store calls
-						// using the same value.
 						oldv := e.value
 						newv, op := valueFn(oldv, true)
 						switch op {
