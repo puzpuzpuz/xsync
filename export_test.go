@@ -89,9 +89,14 @@ func MapGrowSlow[K comparable, V any](m *Map[K, V], table *MapTable[K, V]) bool 
 	return m.resizeSlow(table, mapGrowHint)
 }
 
+// MapClearSlow starts a clear with the table observed by the caller.
+func MapClearSlow[K comparable, V any](m *Map[K, V], table *MapTable[K, V]) bool {
+	return m.resizeSlow(table, mapClearHint)
+}
+
 // MapStartResize starts a resize of m like resize does, but doesn't allocate
-// or publish a next table. Pass the returned seq to MapEndResize to end the
-// resize. m must not be resizing.
+// or publish a next table. Pass the returned seq to MapEndResize or MapEndClear
+// to end the resize. m must not be resizing.
 func MapStartResize[K comparable, V any](m *Map[K, V]) (seq uint64) {
 	seq = resizeSeq(m.resizeCtl.Load())
 	if seq&1 == 1 || !m.resizeCtl.CompareAndSwap(resizeCtl(seq, 0), resizeCtl(seq+1, 0)) {
@@ -118,4 +123,12 @@ func MapEndResize[K comparable, V any](m *Map[K, V], seq uint64) {
 		newTable = m.table.Load()
 	}
 	m.endResize(seq, newTable)
+}
+
+// MapEndClear finishes a resize started by MapStartResize as a clear and
+// returns the empty table it installed.
+func MapEndClear[K comparable, V any](m *Map[K, V], seq uint64) *MapTable[K, V] {
+	table := newMapTable[K, V](m.minTableLen, maphash.MakeSeed())
+	m.endResize(seq, table)
+	return table
 }

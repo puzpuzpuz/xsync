@@ -1075,7 +1075,10 @@ func (m *Map[K, V]) waitOnResizeCond() {
 // against the grow threshold. This is checked before and after starting the
 // resize. The caller then checks the current table again.
 //
-// resize returns true if it did the resize or skipped an unneeded grow or shrink.
+// A clear can be skipped if the seed changed since the caller loaded
+// knownTable. Only a clear changes the seed. Grows and shrinks keep it.
+//
+// resize returns true if it did the resize or found it was no longer needed.
 // It returns false if another resize was already running or started concurrently.
 // In that case, it may help with that resize and wait for it to end, but it may also
 // return while that resize is still running. Callers that need their own resize
@@ -1101,9 +1104,8 @@ func (m *Map[K, V]) resize(knownTable *mapTable[K, V], hint mapResizeHint) bool 
 	return m.resizeSlow(knownTable, hint)
 }
 
-// resizeSlow is the slow path of resize: it starts a resize and, unless the
-// grow or shrink turns out to be unneeded, does it. It doesn't depend on the
-// fast path checks of resize, because the table may change right after them.
+// resizeSlow is the slow path of resize: it starts a resize and rechecks
+// whether it's needed, since the table may have changed after the fast path.
 func (m *Map[K, V]) resizeSlow(knownTable *mapTable[K, V], hint mapResizeHint) bool {
 	seq := resizeSeq(m.resizeCtl.Load())
 	if seq&1 == 1 || !m.resizeCtl.CompareAndSwap(resizeCtl(seq, 0), resizeCtl(seq+1, 0)) {
@@ -1141,6 +1143,11 @@ func (m *Map[K, V]) resizeSlow(knownTable *mapTable[K, V], hint mapResizeHint) b
 			return true
 		}
 	case mapClearHint:
+		// Another Clear may have finished before we won the CAS.
+		if table.seed != knownTable.seed {
+			m.cancelResize(seq)
+			return true
+		}
 		newTable = newMapTable[K, V](m.minTableLen, maphash.MakeSeed())
 	default:
 		panic(fmt.Sprintf("unexpected resize hint: %d", hint))
@@ -1579,9 +1586,15 @@ delete_loop_attempt:
 
 // Clear deletes all keys and values currently stored in the map.
 func (m *Map[K, V]) Clear() {
-	// If another resize is running, resize returns false without clearing.
-	// A grow or shrink copies all entries to the new table, so we must try again.
-	for !m.resize(m.table.Load(), mapClearHint) {
+	table := m.table.Load()
+	seed := table.seed
+	for !m.resize(table, mapClearHint) {
+		// If another Clear emptied the map while we waited, we're done.
+		// A grow or shrink preserves the entries, so we must retry.
+		table = m.table.Load()
+		if table.seed != seed {
+			return
+		}
 		runtime.Gosched()
 	}
 }
