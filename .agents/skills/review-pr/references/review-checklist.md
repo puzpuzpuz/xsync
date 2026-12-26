@@ -6,7 +6,7 @@ Distilled from `xsync/v4` internals and historical pull request reviews. Check e
 
 ### Map (`map.go`)
 - **Audit every reader when changing bucket/pointer/meta lifecycles**: `Map` has multiple concurrent readers: `Load`, `Range`, `RangeRelaxed`, `Stats`, plus the optimistic lock-free fast paths in `LoadOrCompute` and `doComputeUnsafe`.
-  - *Historical bug (PR #214)*: Unlinking an empty overflow bucket caused `Stats()` to panic with a nil pointer dereference and fail `-race` because `Stats()` did a plain `if b.next == nil` followed by `atomic.LoadPointer(&b.next)`. Any field mutated concurrently must be loaded atomically *once* into a local variable before nil-checking and dereferencing.
+  - *Example (found in review of PR #214)*: `Stats()` read `b.next` twice, a plain `if b.next == nil` followed by `atomic.LoadPointer(&b.next)`. The plain read races with writers that append a bucket, and once overflow buckets can be unlinked, it also leads to a nil pointer dereference. The fix is part of PR #214, so check the current code instead of assuming it's there. Any field mutated concurrently must be loaded atomically *once* into a local variable before nil-checking and dereferencing.
 - **Reverse-order resize checks**: After acquiring `rootb.mu.Lock()`, checks for in-progress resize (`resizeSeq(m.resizeCtl.Load())&1 == 1`) and `m.newerTableExists(table)` must stay in reverse order of `resize`.
 - **Stale table grows & resize spinning**:
   - `Store`, `doCompute`, and `doComputeUnsafe` must pass the `table` they observed full to `m.resize(table, mapGrowHint)`, not a fresh `m.table.Load()`. Keep comments documenting this caller invariant.
@@ -19,7 +19,7 @@ Distilled from `xsync/v4` internals and historical pull request reviews. Check e
   - In `DeleteMatching`, a panic or `runtime.Goexit` must also subtract `bucketDeleted` via `table.addSize` so the striped size counter stays accurate.
   - In `Compute` and `LoadOrCompute`, verify `valueFn` cannot be invoked more than once across resize-retry loops (`goto compute_attempt`).
 - **Document cross-path invariants**: If one path assumes a structural invariant (for example, "no empty overflow bucket exists outside a lock"), verify *every* mutation path (`doCompute`, `doComputeUnsafe`, `DeleteMatching`, `resize`) upholds it and state the invariant in a comment on the shared helper.
-- **Plain vs atomic stores**: Plain stores to bucket fields are only valid on newly allocated unpublished buckets or destination buckets exclusively owned by a single resize helper. Published buckets must write `meta` and `entries` atomically in the required order (on insert: entry before meta; on delete: meta before entry).
+- **Plain vs atomic stores**: Plain stores to bucket fields are only valid on newly allocated unpublished buckets or destination buckets exclusively owned by a single resize helper. Published buckets must write `meta` and `entries` atomically, with `meta` before the entry on both insert and delete. Lock-free readers can therefore see an occupied `meta` byte with a nil entry, so they must nil-check the loaded entry pointer.
 
 ### RBMutex (`rbmutex.go`)
 - **Zero-value safety**: Zero-value `RBMutex` is documented as usable and must behave like `sync.RWMutex` without taking the fast path or allocating tokens.
@@ -31,7 +31,7 @@ Distilled from `xsync/v4` internals and historical pull request reviews. Check e
 - **Striped semantics**: A single stripe never reflects the global count; `Value()` sums all stripes and returns an estimate under concurrent updates (PR #115).
 
 ### Queues (`mpmcqueue.go`, `spscqueue.go`, `umpscqueue.go`)
-- **GC reachability**: Dequeued slots must clear/zero stored values (`var zeroI I; slot.item = zeroI`) so popped pointers/slices do not remain reachable and leak memory (especially in pooled segments like `UMPSCQueue`).
+- **GC reachability**: Dequeued slots must clear/zero stored values (`var zeroI I; slot.item = zeroI`) so popped pointers/slices do not remain reachable and leak memory. `MPMCQueue` and `SPSCQueue` do this in `TryDequeue`. `UMPSCQueue` pools its segments, so it needs the same; the fix is in PR #233, so check the current code instead of assuming it's there.
 - **Capacity rounding & overflow**:
   - `MPMCQueue` rounds capacity up to the next power of 2 and validates `capacity >= 1` and `uint64(capacity) <= mpmcQueueMaxRequestedCapacity` (architecture-dependent via `bits.UintSize`).
   - `SPSCQueue` does *not* round capacity; preserve this documented distinction.
@@ -41,11 +41,11 @@ Distilled from `xsync/v4` internals and historical pull request reviews. Check e
 
 - **Cache-line padding math (`cacheLineSize = 64`)**:
   - Whenever fields are added, removed, or reordered in padded structs (`MPMCQueue`, `SPSCQueue`, `UMPSCQueue`, `queueSegment`, `Counter`, `cstripe`, `ptoken`, `RToken`, `rslot`, `bucketPadded`), recalculate the padding byte size (PR #200).
-  - For structs containing `sync.Mutex` (whose size can change under `-race` or across Go versions), pad to a cache-line multiple via `(cacheLineSize - unsafe.Sizeof(...)%cacheLineSize) % cacheLineSize` (PR #226).
+  - For structs containing `sync.Mutex` (8 bytes with gc, with or without `-race`, but Go doesn't guarantee that: it's 32 bytes under TinyGo's multicore scheduler), pad to a cache-line multiple via `(cacheLineSize - unsafe.Sizeof(...)%cacheLineSize) % cacheLineSize` (PR #226).
   - Preserve `bucket` field order (`meta`, `entries`, `mu`, `next`): `mu` stays ahead of `next` to avoid false-sharing invalidation of the next bucket's hot read fields when `[]bucketPadded` has an 8-byte malloc header (PR #206).
   - Keep `mapTable` compact (avoid pushing it past 64 bytes on amd64, PR #202).
 - **Inlining & escape analysis on hot paths**:
-  - Extracting shared helpers out of `Map.Load` can defeat inlining and regress reads by 9–13% (PR #214). Duplicating small hash logic in `Load` while sharing a helper (`hashKey`) in write/resize paths is acceptable when backed by benchmarks.
+  - Extracting shared helpers out of `Map.Load` can defeat inlining and regress reads by 9–13% (PR #214). Keeping small hash logic inline in `Load` while the write/resize paths share a helper (`hashKey` in PR #214) is acceptable when backed by benchmarks.
   - Replacing direct `==` / `maphash.Comparable` with function pointers or relaxing `K comparable` typically prevents inlining and regresses all map ops (PR #155).
   - Verify `unsafe.Pointer` micro-optimizations actually beat what the Go compiler already generates (PR #193).
 - **Hash function quality & safety**:
@@ -59,7 +59,8 @@ Distilled from `xsync/v4` internals and historical pull request reviews. Check e
   - 64-bit atomics (`atomic.LoadUint64`, `atomic.AddInt64`, etc.) require 8-byte alignment on 32-bit; prefer typed `atomic.Uint64` / `atomic.Int64` or guarantee struct alignment (PR #42).
   - Guard against `int` truncation when converting to/from `uint64` in bounds checks and tests; derive limits from `bits.UintSize`, not hardcoded `1 << 62` (PR #200).
 - **Single CPU (`GOMAXPROCS=1`)**:
-  - Yield with `runtime.Gosched()` in busy-spin loops (both production retry loops and test phase barriers) so single-core runs do not starve other goroutines (PR #213, #214).
+  - Yield with `runtime.Gosched()` in busy-spin loops (both production retry loops and test phase barriers) so single-core runs do not starve other goroutines (PR #214).
+  - Goroutine counts derived from `GOMAXPROCS` in tests must be at least 1. `numGoroutines/2` is 0 on a single CPU, so no goroutines start and the test fails or checks nothing (PR #213).
 - **Zero dependencies & Go 1.24+**:
   - Reject external dependencies in `go.mod` (keep `module github.com/puzpuzpuz/xsync/v4` and `go 1.24` stdlib-only).
   - Prefer stdlib intrinsics and Go 1.24 idioms (`bits.Len64`, `min`/`max`, `for range n`, `b.Loop()`, method values like `return m.Range` for `iter.Seq2`) over hand-rolled bit hacks or verbose wrappers (PR #179, #181, #200).
@@ -73,7 +74,7 @@ Distilled from `xsync/v4` internals and historical pull request reviews. Check e
   - Boundary tests must cover exact limits (e.g., `nextPowOf2(N)` succeeds and `+1` fails; 1/2/4/8-byte signed and unsigned integer keys including negative values).
 - **Goroutine-safe assertions**: Never call `t.Fatal`, `t.Fatalf`, `t.FailNow`, or `t.SkipNow` from spawned goroutines — use `t.Error`/`t.Errorf` (PR #80).
 - **Reuse & encapsulation**:
-  - Reuse existing file helpers (`reader`, `writer`, `optimisticReader`, `optimisticWriter`, `runParallel` in `rbmutex_test.go`, etc.) instead of duplicating concurrent hammer code (PR #227).
+  - Reuse existing file helpers (`reader`, `writer`, `optimisticReader`, `optimisticWriter` in `rbmutex_test.go`, `runParallel` in `map_test.go`, etc.) instead of duplicating concurrent hammer code (PR #227).
   - Tests live in `package xsync_test`; expose internal test-only hooks through `export_test.go` rather than making helpers public in production files (PR #107).
   - When a test only exercises an internal helper via `export_test.go` (not the public race path), check whether a public reproducer is feasible or require a comment at the production call sites guarding the invariant (PR #214).
 
