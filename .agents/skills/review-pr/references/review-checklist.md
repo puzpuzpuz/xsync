@@ -31,7 +31,7 @@ Distilled from `xsync/v4` internals and historical pull request reviews. Check e
 - **Striped semantics**: A single stripe never reflects the global count; `Value()` sums all stripes and returns an estimate under concurrent updates (PR #115).
 
 ### Queues (`mpmcqueue.go`, `spscqueue.go`, `umpscqueue.go`)
-- **GC reachability**: Dequeued slots must clear/zero stored values (`var zeroI I; slot.item = zeroI`) so popped pointers/slices do not remain reachable and leak memory. `MPMCQueue` and `SPSCQueue` do this in `TryDequeue`. `UMPSCQueue` pools its segments, so it needs the same; the fix is in PR #233, so check the current code instead of assuming it's there.
+- **GC reachability**: Dequeued slots must clear/zero stored values (`var zeroI I; slot.item = zeroI`) so popped pointers/slices do not remain reachable and leak memory. `MPMCQueue` and `SPSCQueue` do this in `TryDequeue`. `UMPSCQueue` needs the same: its current segment keeps dequeued values reachable until the consumer has read the whole segment, and finished value slices go to a `sync.Pool`. The fix is in PR #233, so check the current code instead of assuming it's there.
 - **Capacity rounding & overflow**:
   - `MPMCQueue` rounds capacity up to the next power of 2 and validates `capacity >= 1` and `uint64(capacity) <= mpmcQueueMaxRequestedCapacity` (architecture-dependent via `bits.UintSize`).
   - `SPSCQueue` does *not* round capacity; preserve this documented distinction.

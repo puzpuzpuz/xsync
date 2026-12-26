@@ -20,7 +20,7 @@ For deep data-structure invariants, concurrency traps, and historical PR lessons
 Inspect the PR metadata, discussion, linked issues, and full diff:
 
 ```bash
-gh pr view <PR> --json title,body,author,files,reviews,comments
+gh pr view <PR> --json title,body,author,files,reviews,comments,mergeable,statusCheckRollup
 gh api 'repos/{owner}/{repo}/pulls/<PR>/comments' --paginate --jq '.[] | "\(.user.login) \(.path):\(.line // .original_line): \(.body)"'
 gh pr diff <PR>
 ```
@@ -44,6 +44,14 @@ git worktree add --detach /tmp/xsync-pr-<PR> FETCH_HEAD
 git worktree add --detach /tmp/xsync-base-<PR> "$(git merge-base origin/main FETCH_HEAD)"
 ```
 
+Check how far the PR is behind `main`, since checks on an old branch say nothing about the code added to `main` later:
+
+```bash
+git log --oneline "$(git -C /tmp/xsync-pr-<PR> rev-parse HEAD)..origin/main" -- '*.go'
+```
+
+If `mergeable` is `CONFLICTING`, ask for a rebase, treat local results as provisional, and check whether the change also has to cover code paths that only exist on `main` (for example, PR #214 was based on a commit without `doComputeUnsafe`, so it didn't touch that delete path). If the PR is behind but merges cleanly, run `git -C /tmp/xsync-pr-<PR> merge --no-edit origin/main` and repeat the tests. Do that last, because the before/after and benchmark comparisons need the original PR commit.
+
 The commands below run the PR's code on this machine. For PRs from outside contributors, read the diff first and look for anything a data structure change doesn't need: file, network or process access, `init()` or `TestMain` functions, and `go.mod` changes (`replace`, `toolchain`, new dependencies). If something looks off, stop and tell the user before running it.
 
 Run the full verification matrix inside the PR checkout (matches `.github/workflows/` plus single-CPU checks):
@@ -53,30 +61,34 @@ go vet ./...
 go test -v ./...
 go test -timeout 10m -race ./...
 GOARCH=386 go test ./...
-GOMAXPROCS=1 go test -race -run <AffectedTests> ./...
+GOMAXPROCS=1 go test -count=1 -race -run <AffectedTests> ./...
 ```
 
 Notes:
 - **`GOARCH=386` is mandatory**: Contributors on arm64/amd64 frequently miss 32-bit `int` truncation/overflow and 8-byte alignment panics for 64-bit atomics. Running these tests takes a host that can execute 386 binaries, such as linux/amd64. Elsewhere (Go has no `darwin/386` port at all), compile them with `GOOS=linux GOARCH=386 go test -c -o /dev/null .` and say in the review that they were built but not run.
-- **`GOMAXPROCS=1` catches spin starvation**: Concurrent tests or production spin loops without `runtime.Gosched()` can hang or crawl on 1 CPU.
-- **Bug fixes require before/after reproduction**: Copy the PR's changed `_test.go` files into `/tmp/xsync-base-<PR>` and run the new regression test there (or verify how it fails before the fix) to confirm it actually fails without the patch and passes with it. If a PR claims to fix a race, panic, or leak, try to write or mentally construct a tight reproducer (including concurrent `Stats()`, `RangeRelaxed()`, `Clear()`, or `runtime.Goexit` where relevant).
+- **`GOMAXPROCS=1` catches spin starvation**: Concurrent tests or production spin loops without `runtime.Gosched()` can hang or crawl on 1 CPU. Keep `-count=1`: Go's test cache ignores `GOMAXPROCS`, so without it the command may just print the `(cached)` result of an earlier multi-CPU run. Don't replace the variable with `-cpu=1`, which is applied after package-level values such as `maxResizeHelpers` are computed.
+- **Bug fixes require before/after reproduction**: Copy the PR's changed `_test.go` files into `/tmp/xsync-base-<PR>` and run the new regression test there (or verify how it fails before the fix) to confirm it actually fails without the patch and passes with it. The failure must come from the test itself: a build error on the base (for example, `export_test.go` exposing a helper that only the PR has) also exits with a non-zero code, but reproduces nothing. In that case, copy only the regression test and the helpers it needs. If a PR claims to fix a race, panic, or leak, try to write or mentally construct a tight reproducer (including concurrent `Stats()`, `RangeRelaxed()`, `Clear()`, or `runtime.Goexit` where relevant).
 
 ### 3. Verify Performance Claims and Regressions
 
 Run benchmarks whenever a PR claims a speedup, modifies any hot path, changes struct layout/padding, or adds safeguards (`defer`, extra checks, helper calls) on operations called in tight loops.
 
-1. **Benchmark against `main` using the repository's own benchmarks**, not only custom microbenchmarks from the PR description. Run `-count=6` to `-count=10` with `-benchmem` and compare with `benchstat`:
+1. **Benchmark against `main` using the repository's own benchmarks**, not only custom microbenchmarks from the PR description. Collect 6 to 10 runs per side with `-benchmem`, alternating between the two sides so that thermal and background noise affects both equally, and compare with `benchstat`. Pick only the benchmarks relevant to the change: one run of the whole `Map` list takes over a minute per side:
 
    ```bash
    # Relevant repo benchmarks by component:
-   # Map:        BenchmarkMap_NoWarmUp|BenchmarkMap_WarmUp|BenchmarkMapInt_|BenchmarkMapCompute|BenchmarkMapRange|BenchmarkMapRangeRelaxed|BenchmarkMapParallelRehashing|BenchmarkMapDeleteMatching|BenchmarkMapAlign_
+   # Map:        BenchmarkMap_NoWarmUp|BenchmarkMap_WarmUp|BenchmarkMapInt_|BenchmarkMapCompute|BenchmarkMapRange|BenchmarkMapRangeRelaxed|BenchmarkMapParallelRehashing|BenchmarkMapDeleteMatching|BenchmarkMapAlign_|BenchmarkMapSizing
+   # Map memory: BenchmarkMapMemoryFootprint (reports heap-B/map; use for layout changes, with -benchtime=1x)
    # RBMutex:    BenchmarkRBMutex
    # Counter:    BenchmarkCounter
    # MPMCQueue:  BenchmarkMPMCQueue
    # SPSCQueue:  BenchmarkSPSCQueue
    # UMPSCQueue: BenchmarkChanVsUMPSCQueue
-   (cd /tmp/xsync-base-<PR> && go test -run=^$ -bench='<Pattern>' -benchmem -count=10 . > /tmp/xsync-bench-<PR>-main.txt)
-   (cd /tmp/xsync-pr-<PR> && go test -run=^$ -bench='<Pattern>' -benchmem -count=10 . > /tmp/xsync-bench-<PR>-pr.txt)
+   rm -f /tmp/xsync-bench-<PR>-*.txt
+   for i in $(seq 10); do
+     (cd /tmp/xsync-base-<PR> && go test -run=^$ -bench='<Pattern>' -benchmem . >> /tmp/xsync-bench-<PR>-main.txt)
+     (cd /tmp/xsync-pr-<PR> && go test -run=^$ -bench='<Pattern>' -benchmem . >> /tmp/xsync-bench-<PR>-pr.txt)
+   done
    go run golang.org/x/perf/cmd/benchstat@latest /tmp/xsync-bench-<PR>-main.txt /tmp/xsync-bench-<PR>-pr.txt
    ```
 
@@ -85,11 +97,11 @@ Run benchmarks whenever a PR claims a speedup, modifies any hot path, changes st
    - Watch both `ns/op` and `allocs/op` / `B/op`, including churn cases (for example, repeated `Delete` + `Store` on overflow buckets) as well as steady-state throughput.
    - Question any claimed delta that does not match the diff (for example, a reported speedup on `reads=100%` when the diff does not touch `Load`).
    - Remember cache-line differences: 64 bytes on x86 vs 128 bytes on Apple Silicon. A change that wins on M-series can regress on x86 if a hot struct (like `mapTable`) grows past 64 bytes.
-3. **Inspect compiler output on hot-path edits** when inlining, escape analysis, or bounds-check elimination (BCE) is relevant:
+3. **Inspect compiler output on hot-path edits** when inlining, escape analysis, or bounds-check elimination (BCE) is relevant. Filter the output by file and function, since unfiltered `-m` prints over 10,000 lines:
 
    ```bash
-   go test -gcflags="-m" -run=^$ .
-   go test -gcflags="-d=ssa/check_bce/debug=1" -run=^$ .
+   go test -gcflags="-m" -run=^$ . 2>&1 | grep '^\./<File>\.go:.*<Func>' | sort -u
+   go test -gcflags="-d=ssa/check_bce/debug=1" -run=^$ . 2>&1 | grep '^\./<File>\.go:' | sort -u
    ```
 
 Reject added `unsafe` complexity or readability trade-offs if gains fall within noise on the project's benchmarks.
