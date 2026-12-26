@@ -30,10 +30,24 @@ func TestSPSCQueueInvalidSize(t *testing.T) {
 	t.Fatal("no panic detected")
 }
 
+func TestSPSCQueueAcqRelInvalidSize(t *testing.T) {
+	defer func() { recover() }()
+	NewSPSCQueueAcqRel[int](0)
+	t.Fatal("no panic detected")
+}
+
 func TestSPSCQueueWraparound(t *testing.T) {
+	testSPSCQueueWraparound(t, NewSPSCQueue[int])
+}
+
+func TestSPSCQueueAcqRelWraparound(t *testing.T) {
+	testSPSCQueueWraparound(t, NewSPSCQueueAcqRel[int])
+}
+
+func testSPSCQueueWraparound(t *testing.T, newQueue func(int) *SPSCQueue[int]) {
 	const capacity = 3
 	const cycles = 5
-	q := NewSPSCQueue[int](capacity)
+	q := newQueue(capacity)
 	// Cycle through the queue multiple times to test index wraparound
 	for cycle := range cycles {
 		for i := range capacity {
@@ -41,11 +55,17 @@ func TestSPSCQueueWraparound(t *testing.T) {
 				t.Fatalf("cycle %d: enqueue %d failed", cycle, i)
 			}
 		}
+		if q.TryEnqueue(-1) {
+			t.Fatalf("cycle %d: enqueue on full queue should fail", cycle)
+		}
 		for i := range capacity {
 			v, ok := q.TryDequeue()
 			if !ok || v != cycle*capacity+i {
 				t.Fatalf("cycle %d: got %v/%v, want %d/true", cycle, v, ok, cycle*capacity+i)
 			}
+		}
+		if _, ok := q.TryDequeue(); ok {
+			t.Fatalf("cycle %d: dequeue on empty queue should fail", cycle)
 		}
 	}
 }
@@ -214,8 +234,8 @@ func TestSPSCQueueTryDequeueOnEmpty(t *testing.T) {
 	}
 }
 
-func hammerSPSCQueueNonBlockingCalls(t *testing.T, cap, numOps int) {
-	q := NewSPSCQueue[int](cap)
+func hammerSPSCQueueNonBlockingCalls(t *testing.T, newQueue func(int) *SPSCQueue[int], cap, numOps int) {
+	q := newQueue(cap)
 	startwg := sync.WaitGroup{}
 	startwg.Add(1)
 	csum := make(chan int, 2)
@@ -259,20 +279,118 @@ func hammerSPSCQueueNonBlockingCalls(t *testing.T, cap, numOps int) {
 }
 
 func TestSPSCQueueNonBlockingCalls(t *testing.T) {
+	testSPSCQueueNonBlockingCalls(t, NewSPSCQueue[int])
+}
+
+func TestSPSCQueueAcqRelNonBlockingCalls(t *testing.T) {
+	testSPSCQueueNonBlockingCalls(t, NewSPSCQueueAcqRel[int])
+}
+
+func testSPSCQueueNonBlockingCalls(t *testing.T, newQueue func(int) *SPSCQueue[int]) {
 	n := 10
 	if testing.Short() {
 		n = 1
 	}
-	hammerSPSCQueueNonBlockingCalls(t, 1, n)
-	hammerSPSCQueueNonBlockingCalls(t, 2, 2*n)
-	hammerSPSCQueueNonBlockingCalls(t, 4, 4*n)
+	hammerSPSCQueueNonBlockingCalls(t, newQueue, 1, n)
+	hammerSPSCQueueNonBlockingCalls(t, newQueue, 2, 2*n)
+	hammerSPSCQueueNonBlockingCalls(t, newQueue, 4, 4*n)
 }
 
-func benchmarkSPSCQueueProdCons(b *testing.B, queueSize, localWork int) {
+// Checks that items are dequeued in order along with everything that
+// was written before they were enqueued.
+func TestSPSCQueueAcqRelPublication(t *testing.T) {
+	type message struct {
+		a, b int
+	}
+	n := 1_000_000
+	if testing.Short() {
+		n = 100_000
+	}
+	q := NewSPSCQueueAcqRel[*message](7)
+	go func() {
+		for i := range n {
+			m := &message{a: i, b: -i}
+			for !q.TryEnqueue(m) {
+				runtime.Gosched()
+			}
+		}
+	}()
+	for i := range n {
+		m, ok := q.TryDequeue()
+		for !ok {
+			runtime.Gosched()
+			m, ok = q.TryDequeue()
+		}
+		if m == nil || m.a != i || m.b != -i {
+			t.Fatalf("got unexpected message: %+v, want %d", m, i)
+		}
+	}
+}
+
+func TestSPSCQueueNoLostWakeups(t *testing.T) {
+	q := NewSPSCQueue[int](1)
+	testQueueNoLostWakeups(t, q.TryEnqueue, q.TryDequeue)
+}
+
+// Checks that a producer that enqueues an item and then loads a flag and
+// a consumer that sets the flag and then tries to dequeue don't miss each
+// other. That's guaranteed by the queues with the default memory ordering,
+// but not by the ones created with the AcqRel constructors.
+func testQueueNoLostWakeups(t *testing.T, enqueue func(int) bool, dequeue func() (int, bool)) {
+	n := uint32(300_000)
+	if testing.Short() {
+		n = 30_000
+	}
+	var s struct {
+		sleeping atomic.Uint32
+		_        [64]byte
+		started  atomic.Uint32
+		_        [64]byte
+		finished atomic.Uint32
+		notified bool // guarded by finished
+	}
+	go func() {
+		for i := uint32(1); i <= n; i++ {
+			for s.started.Load() != i {
+				runtime.Gosched()
+			}
+			enqueue(int(i))
+			s.notified = s.sleeping.Load() == 1
+			s.finished.Store(i)
+		}
+	}()
+	lost := 0
+	for i := uint32(1); i <= n; i++ {
+		s.sleeping.Store(0)
+		s.started.Store(i)
+		// Vary the timing.
+		for range i % 64 {
+			s.finished.Load()
+		}
+		s.sleeping.Store(1)
+		_, ok := dequeue()
+		for s.finished.Load() != i {
+			runtime.Gosched()
+		}
+		if !ok {
+			if !s.notified {
+				lost++
+			}
+			if v, ok := dequeue(); !ok || v != int(i) {
+				t.Fatalf("got %v/%v, want %d/true", v, ok, i)
+			}
+		}
+	}
+	if lost > 0 {
+		t.Fatalf("lost %d wakeups out of %d", lost, n)
+	}
+}
+
+func benchmarkSPSCQueueProdCons(b *testing.B, newQueue func(int) *SPSCQueue[int], queueSize, localWork int) {
 	callsPerSched := queueSize
 	N := int32(b.N / callsPerSched)
 	c := make(chan bool, 2)
-	q := NewSPSCQueue[int](queueSize)
+	q := newQueue(queueSize)
 
 	go func() {
 		foo := 0
@@ -317,11 +435,19 @@ func benchmarkSPSCQueueProdCons(b *testing.B, queueSize, localWork int) {
 }
 
 func BenchmarkSPSCQueueProdCons(b *testing.B) {
-	benchmarkSPSCQueueProdCons(b, 1000, 0)
+	benchmarkSPSCQueueProdCons(b, NewSPSCQueue[int], 1000, 0)
 }
 
 func BenchmarkSPSCQueueProdConsWork100(b *testing.B) {
-	benchmarkSPSCQueueProdCons(b, 1000, 100)
+	benchmarkSPSCQueueProdCons(b, NewSPSCQueue[int], 1000, 100)
+}
+
+func BenchmarkSPSCQueueAcqRelProdCons(b *testing.B) {
+	benchmarkSPSCQueueProdCons(b, NewSPSCQueueAcqRel[int], 1000, 0)
+}
+
+func BenchmarkSPSCQueueAcqRelProdConsWork100(b *testing.B) {
+	benchmarkSPSCQueueProdCons(b, NewSPSCQueueAcqRel[int], 1000, 100)
 }
 
 func benchmarkSPSCChan(b *testing.B, chanSize, localWork int) {

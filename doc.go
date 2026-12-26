@@ -55,6 +55,10 @@
 //     attempt, which may fail because of a race with another goroutine
 //     and not only because the queue is full or empty. Retry a failed
 //     call before deciding that the queue is full or empty.
+//   - [NewMPMCQueueAcqRel] and [NewSPSCQueueAcqRel] create queues that are
+//     faster on amd64, but have a weaker memory ordering. Don't use them
+//     if goroutines enqueue an item and then check a variable to find out
+//     if they have to wake up a consumer: some wakeups may be lost.
 //   - [UMPSCQueue.Dequeue] can't be interrupted. To stop the consumer,
 //     enqueue a value that tells it to stop.
 //   - [RBMutex.RLock] returns a token that must be passed to

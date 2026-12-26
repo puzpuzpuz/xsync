@@ -20,7 +20,9 @@ import (
 // almost free.
 //
 // This relies on the behavior of the gc compiler that is not documented.
-// TestAtomicReleaseCodegen checks the generated code.
+// TestAtomicReleaseCodegen checks the generated code. StoreRel from
+// internal/runtime/atomic is not an alternative: apart from being
+// inaccessible, it's an XCHG on amd64 too.
 //
 // The race detector would report the plain stores, hence the build tag.
 

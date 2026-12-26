@@ -45,8 +45,9 @@ type MPMCQueueOf[I any] = MPMCQueue[I]
 type MPMCQueue[I any] struct {
 	capMask  uint64
 	capShift uint64
+	acqRel   bool
 	// Padding to isolate read-only fields from the head/tail counters.
-	_     [cacheLineSize - 16]byte
+	_     [cacheLineSize - 17]byte
 	head  uint64
 	_     [cacheLineSize - 8]byte
 	tail  uint64
@@ -66,9 +67,9 @@ type slotPadded[I any] struct {
 }
 
 type slot[I any] struct {
-	// atomic.Uint64 is used here to get proper 8 byte alignment on
+	// Uint64 is used here to get proper 8 byte alignment on
 	// 32-bit archs.
-	turn atomic.Uint64
+	turn Uint64
 	item I
 }
 
@@ -95,6 +96,34 @@ func NewMPMCQueue[I any](capacity int) *MPMCQueue[I] {
 	}
 }
 
+// NewMPMCQueueAcqRel creates a new MPMCQueue instance with the given
+// capacity, just like NewMPMCQueue does, but the queue operations use
+// acquire/release memory ordering instead of the sequentially consistent
+// one. This makes the queue faster on amd64, where it avoids one of the
+// two full memory barriers in each successful operation. On other
+// platforms, there is no difference at the moment.
+//
+// Everything written before an item was enqueued is still visible to the
+// goroutine that dequeues it. However, TryEnqueue and TryDequeue may
+// return before their effect is visible to other goroutines, even if the
+// caller goes on to load other variables. For example, this way to wake
+// up a sleeping consumer works with NewMPMCQueue, but may lose wakeups
+// with NewMPMCQueueAcqRel:
+//
+//	// producer                    // consumer
+//	q.TryEnqueue(item)             sleeping.Store(true)
+//	if sleeping.Load() {           if _, ok := q.TryDequeue(); !ok {
+//		wakeUp()                       sleep()
+//	}                              }
+//
+// Use NewMPMCQueue if you need this or if you are not sure. Polling the
+// queue in a loop is fine with both.
+func NewMPMCQueueAcqRel[I any](capacity int) *MPMCQueue[I] {
+	q := NewMPMCQueue[I](capacity)
+	q.acqRel = true
+	return q
+}
+
 // TryEnqueue inserts the given item into the queue. Does not block
 // and returns immediately. The result indicates whether the item
 // was inserted. A false result means that the queue is full or
@@ -107,7 +136,11 @@ func (q *MPMCQueue[I]) TryEnqueue(item I) bool {
 	if slot.turn.Load() == turn {
 		if atomic.CompareAndSwapUint64(&q.head, head, head+1) {
 			slot.item = item
-			slot.turn.Store(turn + 1)
+			if q.acqRel {
+				slot.turn.StoreRelease(turn + 1)
+			} else {
+				slot.turn.Store(turn + 1)
+			}
 			return true
 		}
 	}
@@ -130,7 +163,11 @@ func (q *MPMCQueue[I]) TryDequeue() (item I, ok bool) {
 			item = slot.item
 			ok = true
 			slot.item = zeroI
-			slot.turn.Store(turn + 1)
+			if q.acqRel {
+				slot.turn.StoreRelease(turn + 1)
+			} else {
+				slot.turn.Store(turn + 1)
+			}
 			return
 		}
 	}

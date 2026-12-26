@@ -33,6 +33,8 @@ type SPSCQueue[I any] struct {
 	ccachedIdx uint64
 	_          [cacheLineSize - 8]byte
 	items      []I
+	// Read-only, like items.
+	acqRel bool
 }
 
 // Deprecated: use [NewSPSCQueue].
@@ -53,6 +55,37 @@ func NewSPSCQueue[I any](capacity int) *SPSCQueue[I] {
 	}
 }
 
+// NewSPSCQueueAcqRel creates a new SPSCQueue instance with the given
+// capacity, just like NewSPSCQueue does, but the queue operations use
+// acquire/release memory ordering instead of the sequentially consistent
+// one. This makes the queue faster on amd64, where it avoids a full
+// memory barrier in each successful operation. On other platforms, there
+// is no difference at the moment.
+//
+// Everything written before an item was enqueued is still visible to the
+// goroutine that dequeues it. However, TryEnqueue and TryDequeue may
+// return before their effect is visible to the other goroutine, even if
+// the caller goes on to load other variables. For example, this way to
+// wake up a sleeping consumer works with NewSPSCQueue, but may lose
+// wakeups with NewSPSCQueueAcqRel:
+//
+//	// producer                    // consumer
+//	q.TryEnqueue(item)             sleeping.Store(true)
+//	if sleeping.Load() {           if _, ok := q.TryDequeue(); !ok {
+//		wakeUp()                       sleep()
+//	}                              }
+//
+// Use NewSPSCQueue if you need this or if you are not sure. Polling the
+// queue in a loop is fine with both.
+func NewSPSCQueueAcqRel[I any](capacity int) *SPSCQueue[I] {
+	q := NewSPSCQueue[I](capacity)
+	q.acqRel = true
+	return q
+}
+
+// TryEnqueue and TryDequeue are written in a way that keeps them within
+// the inlining budget of the compiler.
+
 // TryEnqueue inserts the given item into the queue. Does not block
 // and returns immediately. The result indicates that the queue isn't
 // full and the item was inserted.
@@ -63,16 +96,18 @@ func (q *SPSCQueue[I]) TryEnqueue(item I) bool {
 	if next_idx == q.cap {
 		next_idx = 0
 	}
-	cached_idx := q.ccachedIdx
-	if next_idx == cached_idx {
-		cached_idx = atomic.LoadUint64(&q.cidx)
-		q.ccachedIdx = cached_idx
-		if next_idx == cached_idx {
+	if next_idx == q.ccachedIdx {
+		q.ccachedIdx = atomic.LoadUint64(&q.cidx)
+		if next_idx == q.ccachedIdx {
 			return false
 		}
 	}
 	q.items[idx] = item
-	atomic.StoreUint64(&q.pidx, next_idx)
+	if q.acqRel {
+		storeReleaseUint64(&q.pidx, next_idx)
+	} else {
+		atomic.StoreUint64(&q.pidx, next_idx)
+	}
 	return true
 }
 
@@ -82,22 +117,22 @@ func (q *SPSCQueue[I]) TryEnqueue(item I) bool {
 func (q *SPSCQueue[I]) TryDequeue() (item I, ok bool) {
 	// relaxed memory order would be enough here
 	idx := atomic.LoadUint64(&q.cidx)
-	cached_idx := q.pcachedIdx
-	if idx == cached_idx {
-		cached_idx = atomic.LoadUint64(&q.pidx)
-		q.pcachedIdx = cached_idx
-		if idx == cached_idx {
+	if idx == q.pcachedIdx {
+		q.pcachedIdx = atomic.LoadUint64(&q.pidx)
+		if idx == q.pcachedIdx {
 			return
 		}
 	}
-	var zeroI I
-	item = q.items[idx]
-	q.items[idx] = zeroI
-	ok = true
-	next_idx := idx + 1
-	if next_idx == q.cap {
-		next_idx = 0
+	// item is a zero value here, so this also clears the slot.
+	item, q.items[idx] = q.items[idx], item
+	idx++
+	if idx == q.cap {
+		idx = 0
 	}
-	atomic.StoreUint64(&q.cidx, next_idx)
-	return
+	if q.acqRel {
+		storeReleaseUint64(&q.cidx, idx)
+	} else {
+		atomic.StoreUint64(&q.cidx, idx)
+	}
+	return item, true
 }

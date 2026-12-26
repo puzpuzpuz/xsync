@@ -216,6 +216,8 @@ for !q.TryEnqueue("bar") {
 }
 ```
 
+On amd64, a queue created with `NewMPMCQueueAcqRel` is faster, but has a weaker memory ordering. See [below](#acquirerelease-queues) for the details.
+
 ### SPSCQueue
 
 A `SPSCQueue` is a bounded single-producer single-consumer concurrent queue. This means that not more than a single goroutine must be publishing items to the queue while not more than a single goroutine must be consuming those items.
@@ -233,6 +235,29 @@ item, ok := q.TryDequeue() // string
 The queue is based on the data structure from this [article](https://rigtorp.se/ringbuffer). The idea is to reduce the CPU cache coherency traffic by keeping cached copies of read and write indexes used by producer and consumer respectively.
 
 Make sure to implement proper back-off strategy to handle failed optimistic operation attempts. The most basic back-off would be calling `runtime.Gosched()`.
+
+#### Acquire/release queues
+
+`NewSPSCQueueAcqRel` and `NewMPMCQueueAcqRel` create queues that use acquire/release memory ordering instead of the sequentially consistent one:
+
+```go
+q := xsync.NewSPSCQueueAcqRel[string](1024)
+```
+
+Such queues avoid a full memory barrier in each successful operation on amd64. On other platforms, there is no difference at the moment.
+
+An item and everything written before it was enqueued are still visible to the goroutine that dequeues it, so nothing changes for goroutines that simply poll the queue. The difference is that `TryEnqueue` and `TryDequeue` may return before other goroutines can see their effect. This breaks the code that updates the queue and then checks another variable, e.g. to wake up a sleeping consumer:
+
+```go
+// producer; the consumer sets the flag, then calls TryDequeue and
+// goes to sleep if the queue is empty
+q.TryEnqueue("bar")
+if sleeping.Load() { // may be false, while the consumer doesn't see the item yet
+	wakeUp()
+}
+```
+
+Use `NewSPSCQueue` and `NewMPMCQueue` in such cases or if in doubt.
 
 ### UMPSCQueue
 

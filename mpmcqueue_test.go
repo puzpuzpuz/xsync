@@ -36,10 +36,24 @@ func TestMPMCQueueInvalidCapacityTooLarge(t *testing.T) {
 	t.Fatal("no panic detected for overly large capacity")
 }
 
+func TestMPMCQueueAcqRelInvalidSize(t *testing.T) {
+	defer func() { recover() }()
+	NewMPMCQueueAcqRel[int](0)
+	t.Fatal("no panic detected")
+}
+
 func TestMPMCQueueWraparound(t *testing.T) {
+	testMPMCQueueWraparound(t, NewMPMCQueue[int])
+}
+
+func TestMPMCQueueAcqRelWraparound(t *testing.T) {
+	testMPMCQueueWraparound(t, NewMPMCQueueAcqRel[int])
+}
+
+func testMPMCQueueWraparound(t *testing.T, newQueue func(int) *MPMCQueue[int]) {
 	const capacity = 3
 	const cycles = 5
-	q := NewMPMCQueue[int](capacity)
+	q := newQueue(capacity)
 	// Cycle through the queue multiple times to test index wraparound
 	for cycle := range cycles {
 		for i := range capacity {
@@ -52,6 +66,9 @@ func TestMPMCQueueWraparound(t *testing.T) {
 			if !ok || v != cycle*capacity+i {
 				t.Fatalf("cycle %d: got %v/%v, want %d/true", cycle, v, ok, cycle*capacity+i)
 			}
+		}
+		if _, ok := q.TryDequeue(); ok {
+			t.Fatalf("cycle %d: dequeue on empty queue should fail", cycle)
 		}
 	}
 }
@@ -238,9 +255,9 @@ func TestMPMCQueueBoundary(t *testing.T) {
 	}
 }
 
-func hammerMPMCQueueNonBlockingCalls(t *testing.T, gomaxprocs, numOps, numThreads int) {
+func hammerMPMCQueueNonBlockingCalls(t *testing.T, newQueue func(int) *MPMCQueue[int], gomaxprocs, numOps, numThreads int) {
 	runtime.GOMAXPROCS(gomaxprocs)
-	q := NewMPMCQueue[int](numThreads)
+	q := newQueue(numThreads)
 	startwg := sync.WaitGroup{}
 	startwg.Add(1)
 	csum := make(chan int, numThreads)
@@ -292,17 +309,80 @@ func hammerMPMCQueueNonBlockingCalls(t *testing.T, gomaxprocs, numOps, numThread
 }
 
 func TestMPMCQueueNonBlockingCalls(t *testing.T) {
+	testMPMCQueueNonBlockingCalls(t, NewMPMCQueue[int])
+}
+
+func TestMPMCQueueAcqRelNonBlockingCalls(t *testing.T) {
+	testMPMCQueueNonBlockingCalls(t, NewMPMCQueueAcqRel[int])
+}
+
+func testMPMCQueueNonBlockingCalls(t *testing.T, newQueue func(int) *MPMCQueue[int]) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(-1))
 	n := 10
 	if testing.Short() {
 		n = 1
 	}
-	hammerMPMCQueueNonBlockingCalls(t, 1, n, n)
-	hammerMPMCQueueNonBlockingCalls(t, 2, 10*n, 2*n)
-	hammerMPMCQueueNonBlockingCalls(t, 4, 100*n, 4*n)
+	hammerMPMCQueueNonBlockingCalls(t, newQueue, 1, n, n)
+	hammerMPMCQueueNonBlockingCalls(t, newQueue, 2, 10*n, 2*n)
+	hammerMPMCQueueNonBlockingCalls(t, newQueue, 4, 100*n, 4*n)
 }
 
-func benchmarkMPMCQueue(b *testing.B, queueSize, localWork int) {
+// Checks that each item is dequeued once along with everything that was
+// written before it was enqueued.
+func TestMPMCQueueAcqRelPublication(t *testing.T) {
+	type message struct {
+		a, b int
+	}
+	const workers = 2
+	n := 500_000
+	if testing.Short() {
+		n = 50_000
+	}
+	q := NewMPMCQueueAcqRel[*message](8)
+	for w := range workers {
+		go func() {
+			for i := w; i < n; i += workers {
+				m := &message{a: i, b: -i}
+				for !q.TryEnqueue(m) {
+					runtime.Gosched()
+				}
+			}
+		}()
+	}
+	seen := make([]atomic.Int32, n)
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := w; i < n; i += workers {
+				m, ok := q.TryDequeue()
+				for !ok {
+					runtime.Gosched()
+					m, ok = q.TryDequeue()
+				}
+				if m == nil || m.a != -m.b {
+					t.Errorf("got unexpected message: %+v", m)
+					continue
+				}
+				seen[m.a].Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	for i := range seen {
+		if c := seen[i].Load(); c != 1 {
+			t.Fatalf("message %d dequeued %d times", i, c)
+		}
+	}
+}
+
+func TestMPMCQueueNoLostWakeups(t *testing.T) {
+	q := NewMPMCQueue[int](1)
+	testQueueNoLostWakeups(t, q.TryEnqueue, q.TryDequeue)
+}
+
+func benchmarkMPMCQueue(b *testing.B, newQueue func(int) *MPMCQueue[int], queueSize, localWork int) {
 	callsPerSched := queueSize
 	procs := runtime.GOMAXPROCS(-1) / 2
 	if procs == 0 {
@@ -310,7 +390,7 @@ func benchmarkMPMCQueue(b *testing.B, queueSize, localWork int) {
 	}
 	N := int32(b.N / callsPerSched)
 	c := make(chan bool, 2*procs)
-	q := NewMPMCQueue[int](queueSize)
+	q := newQueue(queueSize)
 	for p := 0; p < procs; p++ {
 		go func() {
 			foo := 0
@@ -362,9 +442,17 @@ func benchmarkMPMCQueue(b *testing.B, queueSize, localWork int) {
 }
 
 func BenchmarkMPMCQueue(b *testing.B) {
-	benchmarkMPMCQueue(b, 1000, 0)
+	benchmarkMPMCQueue(b, NewMPMCQueue[int], 1000, 0)
 }
 
 func BenchmarkMPMCQueueWork100(b *testing.B) {
-	benchmarkMPMCQueue(b, 1000, 100)
+	benchmarkMPMCQueue(b, NewMPMCQueue[int], 1000, 100)
+}
+
+func BenchmarkMPMCQueueAcqRel(b *testing.B) {
+	benchmarkMPMCQueue(b, NewMPMCQueueAcqRel[int], 1000, 0)
+}
+
+func BenchmarkMPMCQueueAcqRelWork100(b *testing.B) {
+	benchmarkMPMCQueue(b, NewMPMCQueueAcqRel[int], 1000, 100)
 }
