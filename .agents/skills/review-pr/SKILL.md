@@ -1,0 +1,114 @@
+---
+name: review-pr
+description: >-
+  Review pull requests in the xsync Go concurrency library with maintainer-level
+  rigor. Use when asked to review a PR, inspect a branch or diff against main,
+  evaluate a bug fix or performance optimization, or prepare GitHub review
+  feedback for xsync.
+---
+
+# Reviewing xsync Pull Requests
+
+Perform a hands-on, evidence-backed code review tailored to `xsync` (zero-dependency, Go 1.24+ concurrent data structures). Verify claims locally with tests, `-race`, `GOARCH=386`, `GOMAXPROCS=1`, and `benchstat` rather than trusting PR descriptions alone.
+
+For deep data-structure invariants, concurrency traps, and historical PR lessons, read [review-checklist.md](./references/review-checklist.md).
+
+## Workflow
+
+### 1. Gather PR Context and Check Scope
+
+Inspect the PR metadata, discussion, linked issues, and full diff:
+
+```bash
+gh pr view <PR> --comments
+gh pr diff <PR>
+```
+
+Check scope before diving into line-by-line review:
+
+- **Single cohesive purpose**: Flag PRs that mix unrelated optimizations, combine refactors with subtle concurrency changes, or include drive-by edits (for example, touching diagnostic `Stats()` or unrelated atomic loads in an optimization PR). Recommend splitting when changes carry independent concurrency or performance risks.
+- **Real problem, not cosmetics**: Push back on cosmetic refactors framed as bug fixes (for example, changes where `go vet ./...` already passes and no bug exists).
+- **Existing API fit**: For new exported methods or types, check whether existing APIs (such as `Map.Compute` with `ComputeOp`) already cover the use case, whether naming matches sibling types (`Enqueue`/`Dequeue`, `Try*`, `All`/`AllRelaxed`), and whether `go.mod` remains zero-dependency and `go 1.24`.
+
+### 2. Check Out Safely and Run the Verification Matrix
+
+Prefer a temporary `git worktree` (or clean checkout) so the user's working tree is never disturbed, and remove the worktree when finished:
+
+```bash
+git fetch origin pull/<PR>/head:pr-<PR>
+git worktree add /tmp/xsync-pr-<PR> pr-<PR>
+```
+
+Run the full verification matrix inside the PR checkout (matches `.github/workflows/` plus single-CPU checks):
+
+```bash
+go vet ./...
+go test -v ./...
+go test -timeout 10m -race ./...
+GOARCH=386 go test ./...
+GOMAXPROCS=1 go test -race -run <AffectedTests> ./...
+```
+
+Notes:
+- **`GOARCH=386` is mandatory**: Contributors on arm64/amd64 frequently miss 32-bit `int` truncation/overflow and 8-byte alignment panics for 64-bit atomics.
+- **`GOMAXPROCS=1` catches spin starvation**: Concurrent tests or production spin loops without `runtime.Gosched()` can hang or crawl on 1 CPU.
+- **Bug fixes require before/after reproduction**: Run the PR's new regression test against `main` (or verify how it fails before the fix) to confirm it actually fails without the patch and passes with it. If a PR claims to fix a race, panic, or leak, try to write or mentally construct a tight reproducer (including concurrent `Stats()`, `RangeRelaxed()`, `Clear()`, or `runtime.Goexit` where relevant).
+
+### 3. Verify Performance Claims and Regressions
+
+Run benchmarks whenever a PR claims a speedup, modifies any hot path, changes struct layout/padding, or adds safeguards (`defer`, extra checks, helper calls) on operations called in tight loops.
+
+1. **Benchmark against `main` using the repository's own benchmarks**, not only custom microbenchmarks from the PR description. Run `-count=6` to `-count=10` with `-benchmem` and compare with `benchstat`:
+
+   ```bash
+   # Relevant repo benchmarks by component:
+   # Map:        BenchmarkMap_NoWarmUp|BenchmarkMap_WarmUp|BenchmarkMapInt_|BenchmarkMapCompute|BenchmarkMapRange|BenchmarkMapRangeRelaxed|BenchmarkMapParallelRehashing|BenchmarkMapDeleteMatching|BenchmarkMapAlign_
+   # RBMutex:    BenchmarkRBMutex
+   # Counter:    BenchmarkCounter
+   # MPMCQueue:  BenchmarkMPMCQueue
+   # SPSCQueue:  BenchmarkSPSCQueue
+   # UMPSCQueue: BenchmarkChanVsUMPSCQueue
+   go test -run=^$ -bench='<Pattern>' -benchmem -count=10 . > pr.txt
+   ```
+
+2. **Check unaffected paths and trade-offs**:
+   - Verify safeguards for user callbacks (e.g., `Compute`, `LoadOrCompute`) do not regress internal fast paths (`Load`, `Store`, `LoadOrStore`, `LoadAndStore`, `Delete`).
+   - Watch both `ns/op` and `allocs/op` / `B/op`, including churn cases (for example, repeated `Delete` + `Store` on overflow buckets) as well as steady-state throughput.
+   - Question any claimed delta that does not match the diff (for example, a reported speedup on `reads=100%` when the diff does not touch `Load`).
+   - Remember cache-line differences: 64-byte x86 vs 128-byte Apple Silicon/NUMA. A change that wins on M-series can regress on x86 if a hot struct (like `mapTable`) grows past 64 bytes.
+3. **Inspect compiler output on hot-path edits** when inlining, escape analysis, or bounds-check elimination (BCE) is relevant:
+
+   ```bash
+   go test -gcflags="-m" -run=^$ .
+   go test -gcflags="-d=ssa/check_bce/debug=1" -run=^$ .
+   ```
+
+Reject added `unsafe` complexity or readability trade-offs if gains fall within noise on the project's benchmarks.
+
+### 4. Audit Code, Tests, and Docs
+
+Read [review-checklist.md](./references/review-checklist.md) and systematically check every applicable area:
+
+1. **Concurrency & memory safety**: Lock-free readers (`Load`, `RangeRelaxed`, `Stats`, optimistic read-only paths) vs concurrent mutations/unlinking/resizing; atomic vs plain access consistency; lock release on both `panic` and `runtime.Goexit`; zero-value state transitions; GC reachability of dequeued/deleted values.
+2. **Memory layout & hashing**: `cacheLineSize` (64B) padding math after any field addition/reordering; `sync.Mutex` size under `-race`; `bucket` field order (`mu` before `next`); hash quality against structured/adversarial keys and `h1`/`h2` bit mixing.
+3. **32-bit, race, and single-CPU portability**: `bits.UintSize`-aware bounds checks, 8-byte alignment for 64-bit atomics, `runtime.Gosched()` in spin loops.
+4. **Tests**: Regression test fails on `main`, covers all call sites/branches and edge cases (e.g., panic value assertion, `runtime.Goexit`, 1/2/4/8-byte integer keys, boundary capacity `N` vs `N+1`, concurrent `Stats`/`RangeRelaxed`), never calls `t.Fatal`/`t.Fatalf` from non-main goroutines (use `t.Error`/`t.Errorf`), reuses existing test helpers and modern Go 1.24 idioms (`for range n`, `b.Loop()`), keeps internal test hooks unexported via `export_test.go`.
+5. **Docs & comments**: Exported symbols have godoc; behavioral changes update godoc, `doc.go`, `README.md`, and `example_test.go` consistently; subtle lock/ordering/lifecycle invariants are explained in concise comments; no stale or application-specific comments.
+
+### 5. Deliver the Review
+
+Structure the review concisely, matching `xsync`'s maintainer style:
+
+- **Verdict & local verification summary**: State clearly what you verified locally (`go vet`, `go test`, `-race`, `GOARCH=386`, `GOMAXPROCS=1`, before/after repro, and a compact `benchstat` table with hardware/OS/Go version if benchmarked).
+- **Blocking issues**: Correctness bugs, panics, data races, lock leaks, 32-bit failures, unverified/regressing perf changes, breaking API issues, or critical test gaps. Include exact `file:line`, explain the failure scenario concretely, and provide a minimal suggested fix when clear.
+- **Minor / optional nits**: Clearly mark non-blocking items (code deduplication, helper reuse, loop/benchmark idioms, doc wording consistency, small comments) as optional nits.
+- **Tone**: Direct, technical, constructive, and appreciative of the contribution. Avoid bikeshedding or restating obvious code.
+
+**Do not post reviews or comments to GitHub unless the user explicitly asks to submit them.** Default to presenting the review in the conversation (and offer ready-to-post comment drafts if helpful).
+
+Clean up any temporary worktree and local PR branch when done:
+
+```bash
+git worktree remove /tmp/xsync-pr-<PR>
+git branch -D pr-<PR>
+```
