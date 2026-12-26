@@ -17,6 +17,7 @@ Covered with concurrent stress tests following the approach described [here](htt
 | [`MPMCQueue`](#mpmcqueue) | Buffered `chan` | Bounded multi-producer, multi-consumer ring buffer scaling across many cores |
 | [`SPSCQueue`](#spscqueue) | Buffered `chan` | Low-latency bounded single-producer, single-consumer ring buffer |
 | [`UMPSCQueue`](#umpscqueue) | Unbounded `chan` | Unbounded multi-producer, single-consumer queue for bursty workloads where producers must not block |
+| [`Int32`, `Int64`, `Uint32`, `Uint64`, `Pointer`](#atomics) | `sync/atomic` types | Lock-free algorithms that need C++-style acquire/release and relaxed memory orderings |
 
 ## Benchmarks
 
@@ -55,7 +56,7 @@ Minimal required Go version is **1.24**. The module has **zero external dependen
 
 *Note for pre-v4 users*: the main change between v3 and v4 is removal of non-generic data structures and some improvements in `Map` API. The old `*Of` types are kept as type aliases for the renamed data structures to simplify the migration, e.g. `MapOf` is an alias for `Map`. While the API has some breaking changes, the migration should be trivial: see [Migrating from xsync v3](https://pkg.go.dev/github.com/puzpuzpuz/xsync/v4#hdr-Migrating_from_xsync_v3) in the package documentation for the list of changes.
 
-All data structures must be created with their `New*` functions and must not be copied after first use. Apart from `RBMutex`, their zero values are not usable. Most methods of a zero `Map`, `Counter` or queue panic, but some don't: for example, `TryDequeue` of a zero `SPSCQueue` always reports an empty queue.
+All data structures must be created with their `New*` functions and must not be copied after first use. Apart from `RBMutex` and the [atomics](#atomics), their zero values are not usable. Most methods of a zero `Map`, `Counter` or queue panic, but some don't: for example, `TryDequeue` of a zero `SPSCQueue` always reports an empty queue.
 
 ### Map
 
@@ -254,6 +255,29 @@ item := q.Dequeue() // string
 The backing data structure is represented as a singly linked list of large segments. Each segment is a slice of `T` along with a corresponding `sync.WaitGroup` for each index. Producers use an atomic counter to determine the unique index in the segment where they will write their value, and mark the corresponding wait group as done after having written the value. The consumer simply keeps track of the index it wants to read and waits for the corresponding wait group to complete. Neither operation acquires a lock and therefore performs quite well under highly contentious loads.
 
 Note however that because no locks are acquired, it is unsafe for multiple goroutines to consume from the queue. Consumers must explicitly synchronize between themselves. This allows setups with a single consumer to never acquire a lock, significantly speeding up consumption.
+
+### Atomics
+
+`Int32`, `Int64`, `Uint32`, `Uint64` and `Pointer` are atomics with C++-style memory orderings. Along with the sequentially consistent operations of their `sync/atomic` counterparts, they have `LoadAcquire`, `LoadRelaxed`, `StoreRelease` and `StoreRelaxed` methods. The zero values are ready to use.
+
+```go
+var (
+	data  string
+	ready xsync.Uint32
+)
+// writer goroutine
+data = "foo"
+ready.StoreRelease(1)
+// reader goroutine
+if ready.LoadAcquire() == 1 {
+	fmt.Println(data) // prints foo
+}
+```
+
+These types are meant for the authors of lock-free algorithms. If in doubt, use `sync/atomic`:
+
+- Only the `StoreRelease` and `StoreRelaxed` methods on amd64 are faster than `sync/atomic`: they are compiled to a plain `MOV` instead of `XCHG`, which is a full memory barrier. On other platforms and in `-race` builds, all operations are the same as in `sync/atomic`.
+- A load that follows `StoreRelease` may complete before other goroutines can see the stored value. Algorithms that store to one variable and then check another one, like "enqueue an item, then check if the consumer is sleeping", need `Store`.
 
 ## License
 

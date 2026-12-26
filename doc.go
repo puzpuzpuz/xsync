@@ -20,12 +20,15 @@
 //   - [UMPSCQueue] is an unbounded queue for any number of producer
 //     goroutines and one consumer goroutine. Producers never block,
 //     while the consumer blocks if the queue is empty.
+//   - [Int32], [Int64], [Uint32], [Uint64] and [Pointer] are atomics
+//     with acquire, release and relaxed operations, for the authors of
+//     lock-free algorithms. Prefer sync/atomic for anything else.
 //
 // # Creating and sharing
 //
 // Create a data structure with its New function and share the returned
 // pointer. None of the types may be copied after first use. Except for
-// [RBMutex], the zero values are not usable. Most methods of a zero
+// [RBMutex] and the atomics, the zero values are not usable. Most methods of a zero
 // [Map], [Counter] or queue panic, but some don't: for example,
 // [SPSCQueue.TryDequeue] always reports an empty queue.
 //
@@ -58,6 +61,35 @@
 //     [RBMutex.RUnlock]. The token may be nil: pass it anyway.
 //   - [Map.Size] and [Counter.Value] return estimates while other
 //     goroutines modify the map or the counter.
+//
+// # Memory orderings
+//
+// All operations in sync/atomic are sequentially consistent. [Int32],
+// [Int64], [Uint32], [Uint64] and [Pointer] have such operations too, but
+// also the ones with weaker orderings known from C++:
+//
+//   - A StoreRelease call and a LoadAcquire call that returns the stored
+//     value make everything written before the former visible after the
+//     latter. That's enough to pass data from one goroutine to another.
+//   - LoadRelaxed and StoreRelaxed are only atomic. They say nothing
+//     about other memory operations.
+//
+// The weaker operations are never slower than Load and Store, but only
+// the stores on amd64 are faster: they avoid a full memory barrier. On
+// other platforms, all operations are the same as in sync/atomic.
+//
+// Unlike with Store, a load that follows StoreRelease or StoreRelaxed may
+// complete before other goroutines can see the stored value. So, if two
+// goroutines both store to one variable and then load the other one, each
+// of them may miss the store made by the other:
+//
+//	// goroutine 1            // goroutine 2
+//	a.StoreRelease(1)         b.StoreRelease(1)
+//	x := b.LoadAcquire()      y := a.LoadAcquire()
+//	// Both x and y may be 0. Use Store and Load to rule that out.
+//
+// The race detector doesn't notice when an ordering is too weak: all
+// operations are sequentially consistent if it's enabled.
 //
 // # Migrating from sync.Map
 //
