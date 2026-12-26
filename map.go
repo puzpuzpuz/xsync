@@ -1729,10 +1729,11 @@ func (m *Map[K, V]) Stats() MapStats {
 			if nentriesLocal == 0 {
 				stats.EmptyBuckets++
 			}
-			if b.next == nil {
+			bptr := atomic.LoadPointer(&b.next)
+			if bptr == nil {
 				break
 			}
-			b = (*bucketPadded)(atomic.LoadPointer(&b.next))
+			b = (*bucketPadded)(bptr)
 			stats.TotalBuckets++
 		}
 		if nentries < stats.MinEntries {
