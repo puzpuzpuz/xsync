@@ -77,7 +77,7 @@ Run benchmarks whenever a PR claims a speedup, modifies any hot path, changes st
 
    ```bash
    # Relevant repo benchmarks by component:
-   # Map:        BenchmarkMap_NoWarmUp|BenchmarkMap_WarmUp|BenchmarkMapInt_|BenchmarkMapCompute|BenchmarkMapRange|BenchmarkMapRangeRelaxed|BenchmarkMapParallelRehashing|BenchmarkMapDeleteMatching|BenchmarkMapAlign_|BenchmarkMapSizing
+   # Map:        BenchmarkMap_NoWarmUp|BenchmarkMap_WarmUp|BenchmarkMapInt_|BenchmarkMapCompute|BenchmarkMapRange|BenchmarkMapRangeDelete|BenchmarkMapRangeRelaxed|BenchmarkMapParallelRehashing|BenchmarkMapDeleteMatching|BenchmarkMapAlign_|BenchmarkMapSizing
    # Map memory: BenchmarkMapMemoryFootprint (reports heap-B/map; use for layout changes, with -benchtime=1x)
    # RBMutex:    BenchmarkRBMutex
    # Counter:    BenchmarkCounter
@@ -97,10 +97,10 @@ Run benchmarks whenever a PR claims a speedup, modifies any hot path, changes st
    - Watch both `ns/op` and `allocs/op` / `B/op`, including churn cases (for example, repeated `Delete` + `Store` on overflow buckets) as well as steady-state throughput.
    - Question any claimed delta that does not match the diff (for example, a reported speedup on `reads=100%` when the diff does not touch `Load`).
    - Remember cache-line differences: 64 bytes on x86 vs 128 bytes on Apple Silicon. A change that wins on M-series can regress on x86 if a hot struct (like `mapTable`) grows past 64 bytes.
-3. **Inspect compiler output on hot-path edits** when inlining, escape analysis, or bounds-check elimination (BCE) is relevant. Filter the output by file and function, since unfiltered `-m` prints over 10,000 lines:
+3. **Inspect compiler output on hot-path edits** when inlining, escape analysis, or bounds-check elimination (BCE) is relevant. Filter the output by file and line range, since unfiltered `-m` prints over 10,000 lines and body diagnostics do not include the enclosing function name:
 
    ```bash
-   go test -gcflags="-m" -run=^$ . 2>&1 | grep '^\./<File>\.go:.*<Func>' | sort -u
+   go test -gcflags="-m" -run=^$ . 2>&1 | awk -F: '$1 == "./<File>.go" && $2 >= <StartLine> && $2 <= <EndLine>' | sort -u
    go test -gcflags="-d=ssa/check_bce/debug=1" -run=^$ . 2>&1 | grep '^\./<File>\.go:' | sort -u
    ```
 

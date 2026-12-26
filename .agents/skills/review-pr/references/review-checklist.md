@@ -76,8 +76,8 @@ Distilled from `xsync/v4` internals and historical pull request reviews. Check e
   - Boundary tests must cover exact limits (e.g., an `MPMCQueue` with requested capacity `N` accepts `nextPowOf2(N)` items and rejects the next one, PR #200; 1/2/4/8-byte signed and unsigned integer keys including negative values, PR #195).
 - **Goroutine-safe assertions**: Never call `t.Fatal`, `t.Fatalf`, `t.FailNow`, or `t.SkipNow` from spawned goroutines — use `t.Error`/`t.Errorf` (PR #80).
 - **Reuse & encapsulation**:
-  - Reuse existing file helpers (`reader`, `writer`, `optimisticReader`, `optimisticWriter` in `rbmutex_test.go`, `runParallel` in `map_test.go`, etc.) instead of duplicating concurrent hammer code (PR #227).
-  - Tests live in `package xsync_test`; expose internal test-only hooks through `export_test.go` rather than making helpers public in production files (PR #107).
+  - Reuse existing file helpers (`reader`, `writer`, `optimisticReader`, `optimisticWriter` in `rbmutex_test.go`, `parallelRandMapStorer`/`parallelMapLoader` and `runParallel` for benchmarks in `map_test.go`, etc.) instead of duplicating concurrent hammer or benchmark code (PR #227).
+  - Most tests live in `package xsync_test` (`umpscqueue_test.go` is the exception); expose internal test-only hooks through `export_test.go` rather than making helpers public in production files (PR #107).
   - When a test only exercises an internal helper via `export_test.go` (not the public race path), check whether a public reproducer is feasible or require a comment at the production call sites guarding the invariant (PR #214).
 
 ## 5. Documentation & API Discipline
