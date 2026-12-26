@@ -20,9 +20,12 @@ For deep data-structure invariants, concurrency traps, and historical PR lessons
 Inspect the PR metadata, discussion, linked issues, and full diff:
 
 ```bash
-gh pr view <PR> --comments
+gh pr view <PR> --json title,body,author,files,reviews,comments
+gh api 'repos/{owner}/{repo}/pulls/<PR>/comments' --paginate --jq '.[] | "\(.user.login) \(.path):\(.line // .original_line): \(.body)"'
 gh pr diff <PR>
 ```
+
+The `gh api` call lists the inline review comments, which `gh pr view` leaves out. Prefer `--json` over `gh pr view --comments`: older `gh` versions fail on the latter with a "Projects (classic)" GraphQL error.
 
 Check scope before diving into line-by-line review:
 
@@ -56,7 +59,7 @@ GOMAXPROCS=1 go test -race -run <AffectedTests> ./...
 Notes:
 - **`GOARCH=386` is mandatory**: Contributors on arm64/amd64 frequently miss 32-bit `int` truncation/overflow and 8-byte alignment panics for 64-bit atomics. Running these tests takes a host that can execute 386 binaries, such as linux/amd64. Elsewhere (Go has no `darwin/386` port at all), compile them with `GOOS=linux GOARCH=386 go test -c -o /dev/null .` and say in the review that they were built but not run.
 - **`GOMAXPROCS=1` catches spin starvation**: Concurrent tests or production spin loops without `runtime.Gosched()` can hang or crawl on 1 CPU.
-- **Bug fixes require before/after reproduction**: Run the PR's new regression test against `main` (or verify how it fails before the fix) to confirm it actually fails without the patch and passes with it. If a PR claims to fix a race, panic, or leak, try to write or mentally construct a tight reproducer (including concurrent `Stats()`, `RangeRelaxed()`, `Clear()`, or `runtime.Goexit` where relevant).
+- **Bug fixes require before/after reproduction**: Copy the PR's changed `_test.go` files into `/tmp/xsync-base-<PR>` and run the new regression test there (or verify how it fails before the fix) to confirm it actually fails without the patch and passes with it. If a PR claims to fix a race, panic, or leak, try to write or mentally construct a tight reproducer (including concurrent `Stats()`, `RangeRelaxed()`, `Clear()`, or `runtime.Goexit` where relevant).
 
 ### 3. Verify Performance Claims and Regressions
 
@@ -112,10 +115,10 @@ Structure the review concisely, matching `xsync`'s maintainer style:
 
 **Do not post reviews or comments to GitHub unless the user explicitly asks to submit them.** Default to presenting the review in the conversation (and offer ready-to-post comment drafts if helpful).
 
-Clean up the temporary worktrees and benchmark results when done:
+Clean up the temporary worktrees and benchmark results when done. `--force` is needed because git refuses to remove a worktree with modified or untracked files, such as the copied tests:
 
 ```bash
-git worktree remove /tmp/xsync-pr-<PR>
-git worktree remove /tmp/xsync-base-<PR>
+git worktree remove --force /tmp/xsync-pr-<PR>
+git worktree remove --force /tmp/xsync-base-<PR>
 rm -f /tmp/xsync-bench-<PR>-*.txt
 ```

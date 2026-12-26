@@ -35,12 +35,14 @@ Distilled from `xsync/v4` internals and historical pull request reviews. Check e
 - **Capacity rounding & overflow**:
   - `MPMCQueue` rounds capacity up to the next power of 2 and validates `capacity >= 1` and `uint64(capacity) <= mpmcQueueMaxRequestedCapacity` (architecture-dependent via `bits.UintSize`).
   - `SPSCQueue` does *not* round capacity; preserve this documented distinction.
-- **Single-consumer / single-producer contracts**: `SPSCQueue` (1P/1C) and `UMPSCQueue` (MP/1C) rely on unsynchronized consumer fields (`readHead`, `readIdx`, cached indices) and `sync.Pool` segment reuse; verify no data race with producers when recycling segments.
+- **Single-consumer / single-producer contracts**: Both queues have plain fields that only one side may touch.
+  - `SPSCQueue` (1P/1C): `ccachedIdx` belongs to the producer and `pcachedIdx` to the consumer.
+  - `UMPSCQueue` (MP/1C): `readHead` and `readIdx` belong to the consumer, which also returns finished segments' value slices to a `sync.Pool`. Verify no data race with producers when these slices are reused.
 
 ## 2. Memory Layout, Padding, Inlining, and Hashing
 
 - **Cache-line padding math (`cacheLineSize = 64`)**:
-  - Whenever fields are added, removed, or reordered in padded structs (`MPMCQueue`, `SPSCQueue`, `UMPSCQueue`, `queueSegment`, `Counter`, `cstripe`, `ptoken`, `RToken`, `rslot`, `bucketPadded`), recalculate the padding byte size (PR #200).
+  - Whenever fields are added, removed, or reordered in padded structs (`MPMCQueue`, `slotPadded`, `SPSCQueue`, `UMPSCQueue`, `queueSegment`, `cstripe`, `ptoken`, `RToken`, `rslot`, `counterStripe`, `bucketPadded`), recalculate the padding byte size (PR #200).
   - For structs containing `sync.Mutex` (8 bytes with gc, with or without `-race`, but Go doesn't guarantee that: it's 32 bytes under TinyGo's multicore scheduler), pad to a cache-line multiple via `(cacheLineSize - unsafe.Sizeof(...)%cacheLineSize) % cacheLineSize` (PR #226).
   - Preserve `bucket` field order (`meta`, `entries`, `mu`, `next`): `mu` stays ahead of `next` to avoid false-sharing invalidation of the next bucket's hot read fields when `[]bucketPadded` has an 8-byte malloc header (PR #206).
   - Keep `mapTable` compact (avoid pushing it past 64 bytes on amd64, PR #202).
@@ -71,7 +73,7 @@ Distilled from `xsync/v4` internals and historical pull request reviews. Check e
 - **Complete branch & interaction coverage**:
   - Panic/exit tests must assert the recovered panic value (so swallowing a panic cannot pass), test every distinct call site (existing key, missing key in non-full bucket, missing key in full bucket), and test `runtime.Goexit` (PR #210).
   - Concurrency tests for structural changes (like bucket unlinking or resize changes) must exercise concurrent `Stats()`, `Range()`, `RangeRelaxed()`, and `Clear()` under `-race` (PR #214).
-  - Boundary tests must cover exact limits (e.g., `nextPowOf2(N)` succeeds and `+1` fails; 1/2/4/8-byte signed and unsigned integer keys including negative values).
+  - Boundary tests must cover exact limits (e.g., an `MPMCQueue` with requested capacity `N` accepts `nextPowOf2(N)` items and rejects the next one, PR #200; 1/2/4/8-byte signed and unsigned integer keys including negative values, PR #195).
 - **Goroutine-safe assertions**: Never call `t.Fatal`, `t.Fatalf`, `t.FailNow`, or `t.SkipNow` from spawned goroutines — use `t.Error`/`t.Errorf` (PR #80).
 - **Reuse & encapsulation**:
   - Reuse existing file helpers (`reader`, `writer`, `optimisticReader`, `optimisticWriter` in `rbmutex_test.go`, `runParallel` in `map_test.go`, etc.) instead of duplicating concurrent hammer code (PR #227).
