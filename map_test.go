@@ -2371,6 +2371,38 @@ func TestMapStats(t *testing.T) {
 	}
 }
 
+// This test is meant for the race detector: Stats must not race with
+// the stores that append overflow buckets.
+func TestMapStats_ConcurrentStores(t *testing.T) {
+	const numRuns = 100
+	// This is below the grow threshold, so all stores go to the initial table,
+	// and some of them append an overflow bucket while Stats reads the chain.
+	const numEntries = 100
+	for range numRuns {
+		m := NewMap[int, int]()
+		var done atomic.Bool
+		go func() {
+			for i := range numEntries {
+				m.Store(i, i)
+			}
+			done.Store(true)
+		}()
+		for !done.Load() {
+			if stats := m.Stats(); stats.Size > numEntries {
+				t.Fatalf("size was too large: %d", stats.Size)
+			}
+			runtime.Gosched()
+		}
+		stats := m.Stats()
+		if stats.Size != numEntries {
+			t.Fatalf("size was different from the expected: %d", stats.Size)
+		}
+		if stats.TotalGrowths != 0 {
+			t.Fatalf("zero total growths expected: %d", stats.TotalGrowths)
+		}
+	}
+}
+
 func TestToPlainMap_NilPointer(t *testing.T) {
 	pm := ToPlainMap[int, int](nil)
 	if len(pm) != 0 {
