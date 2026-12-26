@@ -1752,6 +1752,47 @@ func TestMapParallelClear(t *testing.T) {
 	}
 }
 
+func TestMapClearDuringClear(t *testing.T) {
+	m := NewMap[int, int]()
+	m.Store(1, 1)
+	seq := MapStartResize(m)
+	done := make(chan struct{})
+	go func() {
+		m.Clear()
+		close(done)
+	}()
+	slept := waitForTestGoroutineToSleepIn(t, "waitForNextTable", done)
+	table := MapEndClear(m, seq)
+	<-done
+	if !slept {
+		t.Fatal("Clear did not wait for the first clear")
+	}
+	if MapCurrentTable(m) != table {
+		t.Fatal("the waiting Clear replaced the table a second time")
+	}
+}
+
+func TestMapStaleClear(t *testing.T) {
+	m := NewMap[int, int]()
+	table := MapCurrentTable(m)
+	m.Clear()
+	m.Store(1, 1)
+	// Resume a Clear that read the old table before the first clear.
+	if !MapClearSlow(m, table) || MapResizing(m) {
+		t.Fatal("stale clear did not finish")
+	}
+	if _, ok := m.Load(1); !ok {
+		t.Fatal("stale clear removed an entry stored after the first clear")
+	}
+
+	// A grow also replaces the table, but it preserves the entries.
+	table = MapCurrentTable(m)
+	MapGrow(m, table)
+	if !MapClearSlow(m, table) || m.Size() != 0 {
+		t.Fatal("clear after a grow did not empty the map")
+	}
+}
+
 func TestMapClearDuringGrowth(t *testing.T) {
 	const numRuns = 5
 	const numOldEntries = 20_000
