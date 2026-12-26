@@ -69,6 +69,32 @@ func TestUMPSCQueueEnqueueDequeueStructRef(t *testing.T) {
 	}
 }
 
+func TestUMPSCQueueReleasesDequeuedItems(t *testing.T) {
+	q := NewUMPSCQueue[*[64]byte]()
+	released := make(chan struct{})
+	func() {
+		item := new([64]byte)
+		runtime.SetFinalizer(item, func(*[64]byte) { close(released) })
+		q.Enqueue(item)
+	}()
+	if q.Dequeue() == nil {
+		t.Fatal("got nil item")
+	}
+	// The consumer holds no reference to the item anymore, so neither
+	// should the queue.
+	for range 10 {
+		runtime.GC()
+		select {
+		case <-released:
+			runtime.KeepAlive(q)
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	runtime.KeepAlive(q)
+	t.Fatal("dequeued item is still reachable from the queue")
+}
+
 func TestUMPSCQueue(t *testing.T) {
 	for _, goroutines := range []int{1, 4, 16} {
 		t.Run(fmt.Sprintf("goroutines=%d", goroutines), func(t *testing.T) {

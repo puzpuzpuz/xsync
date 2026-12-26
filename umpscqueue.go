@@ -92,10 +92,14 @@ func (hv *queueValue[T]) set(value T) {
 	hv.ready.Done()
 }
 
-// get waits for the value to be ready, then reads it.
+// get waits for the value to be ready, then reads it and clears the slot,
+// so that the queue doesn't keep a dequeued value reachable.
 func (hv *queueValue[T]) get() T {
 	hv.ready.Wait()
-	return hv.item
+	item := hv.item
+	var zero T
+	hv.item = zero
+	return item
 }
 
 type queueSegment[T any] struct {
