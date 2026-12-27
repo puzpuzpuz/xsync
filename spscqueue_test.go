@@ -5,6 +5,7 @@
 package xsync_test
 
 import (
+	"math"
 	"runtime"
 	"strconv"
 	"sync"
@@ -28,6 +29,20 @@ func TestSPSCQueueInvalidSize(t *testing.T) {
 	defer func() { recover() }()
 	NewSPSCQueue[int](0)
 	t.Fatal("no panic detected")
+}
+
+func TestSPSCQueueCapacityTooLarge(t *testing.T) {
+	defer func() {
+		r := recover()
+		if r == nil {
+			t.Fatal("no panic detected for overly large capacity")
+		}
+		if r != "capacity is too large" {
+			t.Fatalf("got panic %v, want capacity is too large", r)
+		}
+	}()
+	// capacity+1 would overflow int and turn into a negative slice length.
+	NewSPSCQueue[int](math.MaxInt)
 }
 
 func TestSPSCQueueWraparound(t *testing.T) {
