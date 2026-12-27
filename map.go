@@ -660,7 +660,9 @@ func (m *Map[K, V]) LoadOrCompute(
 // operation. The actual result contains the value of the map
 // if a corresponding entry is present. Otherwise, it contains
 // the value deleted by this call or, if there was nothing to
-// delete, the zero value. valueFn is called exactly once.
+// delete, the zero value. valueFn is called exactly once. Compute
+// panics if valueFn returns an op other than [CancelOp], [UpdateOp]
+// or [DeleteOp].
 //
 // For example, the following call increments a counter stored
 // under the key, starting from zero if the key is not present:
@@ -807,6 +809,9 @@ func (m *Map[K, V]) doCompute(
 							atomic.StorePointer(&b.entries[idx], unsafe.Pointer(newe))
 						case CancelOp:
 							newv = oldv
+						default:
+							rootb.mu.Unlock()
+							panic(fmt.Sprintf("unexpected compute op: %d", op))
 						}
 						rootb.mu.Unlock()
 						return newv, true
@@ -842,7 +847,7 @@ func (m *Map[K, V]) doCompute(
 				case DeleteOp, CancelOp:
 					rootb.mu.Unlock()
 					return zeroV, false
-				default:
+				case UpdateOp:
 					newe := new(entry[K, V])
 					newe.key = key
 					newe.value = newValue
@@ -861,6 +866,9 @@ func (m *Map[K, V]) doCompute(
 					rootb.mu.Unlock()
 					table.addSize(bidx, 1)
 					return newValue, true
+				default:
+					rootb.mu.Unlock()
+					panic(fmt.Sprintf("unexpected compute op: %d", op))
 				}
 			}
 			b = (*bucketPadded)(b.next)

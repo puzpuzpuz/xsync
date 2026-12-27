@@ -1130,6 +1130,54 @@ func TestMapCompute_CancelOpOnOverflowBucket(t *testing.T) {
 	}
 }
 
+func TestMapCompute_InvalidOp(t *testing.T) {
+	m := NewMap[string, int]()
+	m.Store("foobar", 42)
+
+	// An invalid op for an existing key must panic instead of
+	// returning the new value as if it had been stored.
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic for invalid ComputeOp on existing key")
+			}
+		}()
+		m.Compute("foobar", func(oldValue int, loaded bool) (int, ComputeOp) {
+			return 84, ComputeOp(42)
+		})
+	}()
+	if v, ok := m.Load("foobar"); !ok || v != 42 {
+		t.Fatalf("value should be unchanged after invalid op: %d, %v", v, ok)
+	}
+
+	// An invalid op for a missing key must panic instead of
+	// silently inserting the value like UpdateOp.
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic for invalid ComputeOp on missing key")
+			}
+		}()
+		m.Compute("barbaz", func(oldValue int, loaded bool) (int, ComputeOp) {
+			return 84, ComputeOp(-1)
+		})
+	}()
+	if _, ok := m.Load("barbaz"); ok {
+		t.Fatal("key should not exist after invalid op")
+	}
+	if size := m.Size(); size != 1 {
+		t.Fatalf("size should be 1 after invalid ops: %d", size)
+	}
+
+	// The bucket lock must not be leaked by the panic: the map
+	// remains usable for writes to the same keys.
+	m.Store("foobar", 84)
+	m.Store("barbaz", 84)
+	if v, _ := m.Load("foobar"); v != 84 {
+		t.Fatalf("map should remain usable after invalid op panic: %d", v)
+	}
+}
+
 func testMapStoreThenDeleteKeys[K integerKey](t *testing.T, numEntries int) {
 	t.Helper()
 	m := NewMap[K, K]()
