@@ -6,8 +6,9 @@
 //
 //   - [Map] is a concurrent hash map: a typed, faster alternative to
 //     sync.Map or to a built-in map guarded by a mutex. Reads take no
-//     locks, writes lock a single bucket, and [Map.Compute] and
-//     [Map.LoadOrCompute] do atomic per-key read-modify-write.
+//     locks, writes lock a single bucket, and [Map.Compute],
+//     [Map.ComputeRange] and [Map.LoadOrCompute] do atomic per-key
+//     read-modify-write.
 //   - [Counter] is a striped int64 counter for the counters that many
 //     goroutines update at once, such as metrics.
 //   - [RBMutex] is a reader-biased reader/writer mutex for data that is
@@ -43,11 +44,12 @@
 //
 // # Things to keep in mind
 //
-//   - The functions passed to [Map.Compute], [Map.LoadOrCompute] and
-//     [Map.DeleteMatching] are called with a part of the map locked.
-//     They must be short, and they must not modify or iterate the same
-//     map, which leads to a deadlock. The functions passed to
-//     [Map.Range] and [Map.RangeRelaxed] have no such limits.
+//   - The functions passed to [Map.Compute], [Map.ComputeRange],
+//     [Map.LoadOrCompute] and [Map.DeleteMatching] are called with a
+//     part of the map locked. They must be short, and they must not
+//     modify or iterate the same map, which leads to a deadlock. The
+//     functions passed to [Map.Range] and [Map.RangeRelaxed] have no
+//     such limits.
 //   - [MPMCQueue.TryEnqueue] and [MPMCQueue.TryDequeue] make a single
 //     attempt, which may fail because of a race with another goroutine
 //     and not only because the queue is full or empty. Retry a failed

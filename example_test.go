@@ -133,6 +133,31 @@ func ExampleMap_LoadOrCompute() {
 	// true 1
 }
 
+func ExampleMap_ComputeRange() {
+	m := xsync.NewMap[string, int]()
+	m.Store("alice", 10)
+	m.Store("bob", 20)
+	m.Store("carol", 30)
+
+	m.ComputeRange(func(key string, value int) (newValue int, op xsync.ComputeOp) {
+		switch {
+		case value > 25:
+			return 0, xsync.DeleteOp
+		case value == 20:
+			return value + 1, xsync.UpdateOp
+		default:
+			return value, xsync.CancelOp
+		}
+	})
+	fmt.Printf("size: %d\n", m.Size())
+	v, _ := m.Load("bob")
+	fmt.Printf("bob: %d\n", v)
+
+	// Output:
+	// size: 2
+	// bob: 21
+}
+
 func ExampleMap_DeleteMatching() {
 	m := xsync.NewMap[string, int]()
 	m.Store("alice", 10)

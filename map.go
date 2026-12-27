@@ -110,6 +110,8 @@ type MapOf[K comparable, V any] = Map[K, V]
 //     ask for the same missing key at once, then as soon as one of
 //     them stores a value, the rest get it without computing it.
 //   - DeleteMatching deletes the entries selected by a function.
+//   - ComputeRange updates or deletes all entries selected by a
+//     function, with each operation atomic per key.
 //   - Range and All iterate over the map. RangeRelaxed and
 //     AllRelaxed are faster, but may visit a key more than once.
 //   - Size returns the number of entries.
@@ -708,24 +710,13 @@ func (m *Map[K, V]) Compute(
 // altogether. And finally, if the op is [CancelOp], the entry is left
 // as-is and the returned new value is ignored.
 //
-// ComputeRange offers stronger atomicity guarantees than [Map.Range]
-// followed by a nested [Map.Compute] call. As long as the table loaded
-// at the start of the call remains current and no resize is in
-// progress, f is called with the corresponding bucket locked and the
-// update or deletion is performed in place, without an extra hash
-// table lookup or releasing and reacquiring the bucket lock. If the
-// table is resized during the call or a newer table version is
-// published, ComputeRange disables this optimization and applies the
-// remaining operations through [Map.Compute] on the current table. In
-// either case, no key is passed to f more than once and the update or
-// deletion is atomic with respect to concurrent operations on the same
-// key.
-//
-// Like [Map.Range], ComputeRange does not necessarily correspond to a
-// consistent snapshot of the Map's contents: if the value for any key
-// is stored or deleted concurrently, ComputeRange may reflect any
-// mapping for that key from any point during the call, and
-// insertions into a newer table version may not be visited.
+// Each update or deletion is atomic with respect to concurrent
+// operations on the same key, and f is called at most once per key.
+// ComputeRange does not necessarily correspond to a consistent snapshot
+// of the Map's contents: if the value for any key is stored or deleted
+// concurrently, ComputeRange may reflect any mapping for that key from
+// any point during the call, and insertions into a newer table version
+// may not be visited.
 //
 // This call locks a hash table bucket while f is executed for the
 // entries in that bucket, and may hold the lock across multiple
@@ -745,32 +736,32 @@ func (m *Map[K, V]) Compute(
 func (m *Map[K, V]) ComputeRange(f func(key K, value V) (newValue V, op ComputeOp)) {
 	var anyBucketEmptied bool
 	table := m.table.Load()
-	for bidx := range table.buckets {
+	for bidx := 0; bidx < len(table.buckets); {
 		rootb := &table.buckets[bidx]
 		rootb.mu.Lock()
 		// The following two checks must go in reverse to what's
 		// in the resize method.
 		if seq := resizeSeq(m.resizeCtl.Load()); seq&1 == 1 {
-			// Resize is in progress. Help with the transfer, then finish
-			// with nested Compute calls to avoid acting on a stale table.
+			// Resize is in progress. Help with the transfer, then check
+			// this bucket again: the resize may have been cancelled.
 			rootb.mu.Unlock()
 			m.helpResize(seq)
-			m.computeRangeRemaining(table, bidx, f)
-			return
+			continue
 		}
 		if m.newerTableExists(table) {
 			// Someone resized the table. Finish with nested Compute calls
 			// to apply the remaining operations to the current table.
 			rootb.mu.Unlock()
 			m.computeRangeRemaining(table, bidx, f)
-			return
+			break
 		}
 		if m.computeRangeBucketLocked(table, bidx, rootb, f) {
 			anyBucketEmptied = true
 		}
+		bidx++
 	}
 	if anyBucketEmptied {
-		m.resize(table, mapShrinkHint)
+		m.resize(m.table.Load(), mapShrinkHint)
 	}
 }
 
@@ -783,16 +774,11 @@ func (m *Map[K, V]) computeRangeBucketLocked(
 	rootb *bucketPadded,
 	f func(key K, value V) (newValue V, op ComputeOp),
 ) (emptied bool) {
-	var (
-		deleted int
-		locked  = true
-	)
+	var deleted int
 	defer func() {
-		if locked {
-			rootb.mu.Unlock()
-			if deleted > 0 {
-				table.addSize(uint64(bidx), -deleted)
-			}
+		rootb.mu.Unlock()
+		if deleted > 0 {
+			table.addSize(uint64(bidx), -deleted)
 		}
 	}()
 	b := rootb
@@ -830,11 +816,6 @@ func (m *Map[K, V]) computeRangeBucketLocked(
 			break
 		}
 		b = (*bucketPadded)(b.next)
-	}
-	locked = false
-	rootb.mu.Unlock()
-	if deleted > 0 {
-		table.addSize(uint64(bidx), -deleted)
 	}
 	return emptied
 }

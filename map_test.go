@@ -60,6 +60,43 @@ func runParallel(b *testing.B, benchFn func(pb *testing.PB)) {
 	b.ReportMetric(opsPerSec, "ops/s")
 }
 
+const testPanicVal = "at the disco"
+
+func expectPanic(t *testing.T, fn func()) {
+	t.Helper()
+	var recovered any
+	func() {
+		defer func() {
+			recovered = recover()
+		}()
+		fn()
+	}()
+	if recovered != testPanicVal {
+		t.Fatalf("recovered %v, expected %q", recovered, testPanicVal)
+	}
+}
+
+func expectGoexit(t *testing.T, fn func()) {
+	t.Helper()
+	exited := make(chan bool, 1)
+	go func() {
+		returned := false
+		defer func() {
+			exited <- !returned
+		}()
+		fn()
+		returned = true
+	}()
+	select {
+	case didGoexit := <-exited:
+		if !didGoexit {
+			t.Fatal("callback did not exit via runtime.Goexit")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for runtime.Goexit goroutine")
+	}
+}
+
 func TestMap_BucketStructSize(t *testing.T) {
 	size := unsafe.Sizeof(BucketPadded{})
 	if size != 64 {
@@ -1430,49 +1467,12 @@ func TestMapComputeRange_NilValue(t *testing.T) {
 }
 
 func TestMapComputeRange_CallbackPanicReleasesLock(t *testing.T) {
-	const panicVal = "at the disco"
-
-	expectPanic := func(t *testing.T, fn func()) {
-		t.Helper()
-		var recovered any
-		func() {
-			defer func() {
-				recovered = recover()
-			}()
-			fn()
-		}()
-		if recovered != panicVal {
-			t.Fatalf("recovered %v, expected %q", recovered, panicVal)
-		}
-	}
-
-	expectGoexit := func(t *testing.T, fn func()) {
-		t.Helper()
-		exited := make(chan bool, 1)
-		go func() {
-			returned := false
-			defer func() {
-				exited <- !returned
-			}()
-			fn()
-			returned = true
-		}()
-		select {
-		case didGoexit := <-exited:
-			if !didGoexit {
-				t.Fatal("callback did not exit via runtime.Goexit")
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("timeout waiting for runtime.Goexit goroutine")
-		}
-	}
-
 	modes := []struct {
 		name  string
 		abort func()
 		run   func(*testing.T, func())
 	}{
-		{name: "panic", abort: func() { panic(panicVal) }, run: expectPanic},
+		{name: "panic", abort: func() { panic(testPanicVal) }, run: expectPanic},
 		{name: "goexit", abort: func() { runtime.Goexit() }, run: expectGoexit},
 	}
 	for _, mode := range modes {
@@ -1669,6 +1669,148 @@ func TestMapComputeRange_ConcurrentResize(t *testing.T) {
 	}
 	if stats.TotalShrinks == 0 {
 		t.Fatal("expected at least one table shrink")
+	}
+}
+
+func TestMapComputeRange_NewerTableFallback(t *testing.T) {
+	m := NewMap[int, int]()
+	findKey := func(bucket uint64, start int) int {
+		t.Helper()
+		for key := start; ; key++ {
+			if MapBucketIndex(m, key) == bucket {
+				return key
+			}
+		}
+	}
+	key0 := findKey(0, 0)
+	key1 := findKey(1, key0+1)
+	m.Store(key0, 0)
+	m.Store(key1, 0)
+
+	var calls int
+	var cleared bool
+	m.ComputeRange(func(key, value int) (int, ComputeOp) {
+		calls++
+		if !cleared {
+			cleared = true
+			if key != key0 {
+				t.Fatalf("expected first callback for key %d, got %d", key0, key)
+			}
+			// Clear takes no bucket locks, and the stores go into the new
+			// table while ComputeRange holds a lock on the old one.
+			m.Clear()
+			m.Store(key0, 10)
+			m.Store(key1, 10)
+			return value, CancelOp
+		}
+		if key != key1 {
+			t.Fatalf("expected second callback for key %d, got %d", key1, key)
+		}
+		return value + 1, UpdateOp
+	})
+	if calls != 2 {
+		t.Fatalf("expected 2 calls, got %d", calls)
+	}
+	if v, ok := m.Load(key0); !ok || v != 10 {
+		t.Fatalf("expected (10, true), got (%d, %v) for key %d", v, ok, key0)
+	}
+	if v, ok := m.Load(key1); !ok || v != 11 {
+		t.Fatalf("expected (11, true), got (%d, %v) for key %d", v, ok, key1)
+	}
+}
+
+func TestMapComputeRange_CancelledResizeStillShrinks(t *testing.T) {
+	const numEntries = 1500
+	m := NewMap[int, int]()
+	for i := range numEntries {
+		m.Store(i, i)
+	}
+	rootBuckets := m.Stats().RootBuckets
+	if rootBuckets <= DefaultMinMapTableLen {
+		t.Fatalf("expected table to grow, got %d root buckets", rootBuckets)
+	}
+	keysByBucket := make(map[uint64][]int)
+	m.Range(func(key, value int) bool {
+		bidx := MapBucketIndex(m, key)
+		keysByBucket[bidx] = append(keysByBucket[bidx], key)
+		return true
+	})
+	// Keep a key in the last nonempty bucket before the final bucket, and
+	// empty all the buckets after it so a fallback has nothing to delete.
+	var targetBucket uint64
+	foundTarget := false
+	for bidx := range keysByBucket {
+		if bidx >= uint64(rootBuckets-1) {
+			continue
+		}
+		if !foundTarget || bidx > targetBucket {
+			targetBucket = bidx
+			foundTarget = true
+		}
+	}
+	if !foundTarget {
+		t.Fatalf("expected a nonempty bucket before bucket %d", rootBuckets-1)
+	}
+	var keepKey int
+	foundLowerBucket := false
+	for bidx, keys := range keysByBucket {
+		if bidx < targetBucket {
+			foundLowerBucket = true
+		}
+		if bidx == targetBucket {
+			keepKey = keys[0]
+		}
+	}
+	if !foundLowerBucket {
+		t.Fatalf("expected a nonempty bucket before bucket %d", targetBucket)
+	}
+	for bidx, keys := range keysByBucket {
+		if bidx > targetBucket {
+			for _, key := range keys {
+				m.Delete(key)
+			}
+		}
+	}
+
+	resizeSeqCh := make(chan uint64, 1)
+	var resizeStarted bool
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.ComputeRange(func(key, value int) (int, ComputeOp) {
+			if key == keepKey {
+				if !resizeStarted {
+					resizeStarted = true
+					resizeSeqCh <- MapStartResize(m)
+				}
+				return value, CancelOp
+			}
+			return 0, DeleteOp
+		})
+	}()
+
+	seq := <-resizeSeqCh
+	if !waitForTestGoroutineToSleepIn(t, "waitForNextTable", done) {
+		MapEndResize(m, seq)
+		<-done
+		t.Fatal("ComputeRange did not wait for the resize")
+	}
+	// Cancel the resize without publishing a next table.
+	MapEndResize(m, seq)
+	<-done
+
+	stats := m.Stats()
+	if stats.TotalShrinks != 1 {
+		t.Fatalf("expected 1 shrink, got %d", stats.TotalShrinks)
+	}
+	if stats.RootBuckets != rootBuckets/2 {
+		t.Fatalf("expected %d root buckets, got %d", rootBuckets/2, stats.RootBuckets)
+	}
+	if stats.Size != 1 {
+		t.Fatalf("expected size 1, got %d", stats.Size)
+	}
+	if v, ok := m.Load(keepKey); !ok || v != keepKey {
+		t.Fatalf("expected (%d, true), got (%d, %v) for key %d", keepKey, v, ok, keepKey)
 	}
 }
 
@@ -3014,43 +3156,6 @@ func TestToPlainMap(t *testing.T) {
 }
 
 func TestMapCallbackPanicReleasesLock(t *testing.T) {
-	const panicVal = "at the disco"
-
-	expectPanic := func(t *testing.T, fn func()) {
-		t.Helper()
-		var recovered any
-		func() {
-			defer func() {
-				recovered = recover()
-			}()
-			fn()
-		}()
-		if recovered != panicVal {
-			t.Fatalf("recovered %v, expected %q", recovered, panicVal)
-		}
-	}
-
-	expectGoexit := func(t *testing.T, fn func()) {
-		t.Helper()
-		exited := make(chan bool, 1)
-		go func() {
-			returned := false
-			defer func() {
-				exited <- !returned
-			}()
-			fn()
-			returned = true
-		}()
-		select {
-		case didGoexit := <-exited:
-			if !didGoexit {
-				t.Fatal("callback did not exit via runtime.Goexit")
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("timeout waiting for runtime.Goexit goroutine")
-		}
-	}
-
 	assertBucketUnlocked := func(t *testing.T, m *Map[string, int], key string, wantVal int) {
 		t.Helper()
 		done := make(chan struct{})
@@ -3099,7 +3204,7 @@ func TestMapCallbackPanicReleasesLock(t *testing.T) {
 	}{
 		{
 			name:  "panic",
-			abort: func() { panic(panicVal) },
+			abort: func() { panic(testPanicVal) },
 			run:   expectPanic,
 		},
 		{
@@ -3920,19 +4025,28 @@ func BenchmarkMapComputeRange(b *testing.B) {
 	}{
 		{"UpdateOp", UpdateOp},
 		{"CancelOp", CancelOp},
+		{"DeleteOp", DeleteOp},
 	}
 	for _, impl := range impls {
 		for _, test := range ops {
 			b.Run("impl="+impl.name+"/op="+test.name, func(b *testing.B) {
-				m := NewMap[string, int](WithPresize(benchmarkNumEntries))
-				for i := range benchmarkNumEntries {
-					m.Store(benchmarkKeys[i], i)
-				}
-				computeRangeFn := func(key string, value int) (int, ComputeOp) {
-					if test.op == UpdateOp {
-						return value + 1, UpdateOp
+				newMap := func() *Map[string, int] {
+					m := NewMap[string, int](WithPresize(benchmarkNumEntries))
+					for i := range benchmarkNumEntries {
+						m.Store(benchmarkKeys[i], i)
 					}
-					return value, CancelOp
+					return m
+				}
+				m := newMap()
+				computeRangeFn := func(key string, value int) (int, ComputeOp) {
+					switch test.op {
+					case UpdateOp:
+						return value + 1, UpdateOp
+					case DeleteOp:
+						return 0, DeleteOp
+					default:
+						return value, CancelOp
+					}
 				}
 				rangeFn := func(key string, value int) bool {
 					m.Compute(key, func(oldValue int, loaded bool) (int, ComputeOp) {
@@ -3944,8 +4058,10 @@ func BenchmarkMapComputeRange(b *testing.B) {
 					return true
 				}
 				b.ReportAllocs()
-				b.ResetTimer()
 				for b.Loop() {
+					if test.op == DeleteOp {
+						m = newMap()
+					}
 					if impl.useComputeRange {
 						m.ComputeRange(computeRangeFn)
 					} else {
