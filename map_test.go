@@ -1215,6 +1215,37 @@ func TestMapCompute_InvalidOp(t *testing.T) {
 	}
 }
 
+func TestMapComputeRange_InvalidOp(t *testing.T) {
+	m := NewMap[string, int]()
+	m.Store("foobar", 42)
+
+	// An invalid op for an existing key must panic instead of
+	// being ignored as if CancelOp were returned.
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic for invalid ComputeOp")
+			}
+		}()
+		m.ComputeRange(func(key string, value int) (int, ComputeOp) {
+			return 84, ComputeOp(42)
+		})
+	}()
+	if v, ok := m.Load("foobar"); !ok || v != 42 {
+		t.Fatalf("value should be unchanged after invalid op: %d, %v", v, ok)
+	}
+	if size := m.Size(); size != 1 {
+		t.Fatalf("size should be 1 after invalid op: %d", size)
+	}
+
+	// The bucket lock must not be leaked by the panic: the map
+	// remains usable for writes to the same key.
+	m.Store("foobar", 84)
+	if v, ok := m.Load("foobar"); !ok || v != 84 {
+		t.Fatalf("map should remain usable after invalid op panic: %d, %v", v, ok)
+	}
+}
+
 func TestMapComputeRange_EmptyMap(t *testing.T) {
 	m := NewMap[string, int]()
 	calls := 0

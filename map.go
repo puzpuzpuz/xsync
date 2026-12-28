@@ -708,7 +708,8 @@ func (m *Map[K, V]) Compute(
 // op returned by f is [UpdateOp], the entry is updated to the returned
 // new value. If it is [DeleteOp], the entry is removed from the map
 // altogether. And finally, if the op is [CancelOp], the entry is left
-// as-is and the returned new value is ignored.
+// as-is and the returned new value is ignored. ComputeRange panics if
+// f returns an op other than [CancelOp], [UpdateOp] or [DeleteOp].
 //
 // Each update or deletion is atomic with respect to concurrent
 // operations on the same key, and f is called at most once per key.
@@ -783,7 +784,6 @@ func (m *Map[K, V]) computeRangeBucketLocked(
 	}()
 	b := rootb
 	for {
-		metaw := b.meta
 		for i := range entriesPerMapBucket {
 			eptr := b.entries[i]
 			if eptr == nil {
@@ -800,16 +800,17 @@ func (m *Map[K, V]) computeRangeBucketLocked(
 			case DeleteOp:
 				// Deletion.
 				// First we update the hash, then the entry.
-				newmetaw := setByte(metaw, 0, i)
+				newmetaw := setByte(b.meta, 0, i)
 				atomic.StoreUint64(&b.meta, newmetaw)
 				atomic.StorePointer(&b.entries[i], nil)
-				metaw = newmetaw
 				deleted++
 				if newmetaw == 0 {
 					emptied = true
 				}
 			case CancelOp:
 				// No-op.
+			default:
+				panic(fmt.Sprintf("unexpected compute op: %d", op))
 			}
 		}
 		if b.next == nil {
@@ -823,7 +824,10 @@ func (m *Map[K, V]) computeRangeBucketLocked(
 // computeRangeRemaining finishes ComputeRange using Range-like bucket
 // snapshots of table followed by nested Compute calls on the current
 // table. It is used once the optimization becomes unsafe due to a
-// concurrent resize.
+// concurrent resize. It keeps iterating table instead of the current
+// table: each key lives in a single bucket chain of table, so f is
+// called at most once per key. Iterating the new table could revisit
+// entries that were already processed and then copied there.
 func (m *Map[K, V]) computeRangeRemaining(
 	table *mapTable[K, V],
 	startBidx int,
