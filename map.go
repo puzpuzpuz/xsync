@@ -55,22 +55,22 @@ const (
 	mapClearHint  mapResizeHint = 2
 )
 
-// ComputeOp is returned by the function passed to [Map.Compute] and
-// tells what to do with the entry: update it ([UpdateOp]), delete it
-// ([DeleteOp]) or leave it as it is ([CancelOp]).
+// ComputeOp is returned by the functions passed to [Map.Compute] and
+// [Map.ComputeRange] and tells what to do with the entry: update it
+// ([UpdateOp]), delete it ([DeleteOp]) or leave it as it is
+// ([CancelOp]).
 type ComputeOp int
 
 const (
-	// CancelOp signals to Compute to not do anything as a result
-	// of executing the lambda. If the entry was not present in
+	// CancelOp signals to not do anything as a result of
+	// executing the lambda. If the entry was not present in
 	// the map, nothing happens, and if it was present, the
 	// returned value is ignored.
 	CancelOp ComputeOp = iota
-	// UpdateOp signals to Compute to update the entry to the
-	// value returned by the lambda, creating it if necessary.
+	// UpdateOp signals to update the entry to the value returned
+	// by the lambda, creating it if necessary.
 	UpdateOp
-	// DeleteOp signals to Compute to always delete the entry
-	// from the map.
+	// DeleteOp signals to always delete the entry from the map.
 	DeleteOp
 )
 
@@ -122,9 +122,9 @@ type MapOf[K comparable, V any] = Map[K, V]
 // CLHT is built around idea to organize the hash table in
 // cache-line-sized buckets, so that on all modern CPUs update
 // operations complete with at most one cache-line transfer.
-// Also, Get operations involve no write to memory, as well as no
+// Also, Load operations involve no write to memory, as well as no
 // mutexes or any other sort of locks. Due to this design, in all
-// considered scenarios Map outperforms sync.Map.
+// considered point-operation scenarios Map outperforms sync.Map.
 //
 // Map also borrows ideas from Java's j.u.c.ConcurrentHashMap
 // (immutable K/V pair structs instead of atomic snapshots)
@@ -716,8 +716,8 @@ func (m *Map[K, V]) Compute(
 // ComputeRange does not necessarily correspond to a consistent snapshot
 // of the Map's contents: if the value for any key is stored or deleted
 // concurrently, ComputeRange may reflect any mapping for that key from
-// any point during the call, and insertions into a newer table version
-// may not be visited.
+// any point during the call, and entries inserted during the call may
+// not be visited.
 //
 // This call locks a hash table bucket while f is executed for the
 // entries in that bucket, and may hold the lock across multiple
@@ -823,11 +823,11 @@ func (m *Map[K, V]) computeRangeBucketLocked(
 
 // computeRangeRemaining finishes ComputeRange using Range-like bucket
 // snapshots of table followed by nested Compute calls on the current
-// table. It is used once the optimization becomes unsafe due to a
-// concurrent resize. It keeps iterating table instead of the current
-// table: each key lives in a single bucket chain of table, so f is
-// called at most once per key. Iterating the new table could revisit
-// entries that were already processed and then copied there.
+// table. It is used once a concurrent resize or clear has replaced
+// table, so changes made to it would be lost. It keeps iterating table
+// instead of the current table: each key lives in a single bucket chain
+// of table, so f is called at most once per key. Iterating the new table
+// could revisit entries that were already processed and then copied there.
 func (m *Map[K, V]) computeRangeRemaining(
 	table *mapTable[K, V],
 	startBidx int,
@@ -1533,7 +1533,7 @@ func transferBucketUnsafe[K comparable, V any](
 //
 // To delete the entries that match a condition, consider using
 // [Map.DeleteMatching], which checks and deletes each entry
-// atomically.
+// atomically. To update the entries as well, see [Map.ComputeRange].
 //
 // For a faster, lock-free alternative with relaxed consistency
 // guarantees, see [Map.RangeRelaxed].
