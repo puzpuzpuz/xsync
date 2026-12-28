@@ -1,4 +1,5 @@
 name: report-coverage
+# Not run for PRs from forks: they have no access to the Codecov token.
 on: [push]
 
 jobs:
@@ -6,7 +7,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        go-version: [1.25.x]
+        go-version: [1.27.x]
     name: Build with Go ${{ matrix.go-version }}
     steps:
       - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3
