@@ -1,6 +1,7 @@
 package xsync
 
 import (
+	"math"
 	"sync/atomic"
 )
 
@@ -46,6 +47,10 @@ func NewSPSCQueueOf[I any](capacity int) *SPSCQueue[I] {
 func NewSPSCQueue[I any](capacity int) *SPSCQueue[I] {
 	if capacity < 1 {
 		panic("capacity must be positive number")
+	}
+	if capacity == math.MaxInt {
+		// The internal ring holds capacity+1 slots, which would overflow.
+		panic("capacity is too large")
 	}
 	return &SPSCQueue[I]{
 		cap:   uint64(capacity + 1),
