@@ -187,7 +187,7 @@ func BenchmarkChanVsUMPSCQueue(b *testing.B) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			for b.Loop() {
+			for range b.N {
 				q.Dequeue()
 			}
 		}()
