@@ -110,6 +110,8 @@ type MapOf[K comparable, V any] = Map[K, V]
 //     ask for the same missing key at once, then as soon as one of
 //     them stores a value, the rest get it without computing it.
 //   - DeleteMatching deletes the entries selected by a function.
+//   - ComputeRange updates or deletes all entries selected by a
+//     function, with each operation atomic per key.
 //   - Range and All iterate over the map. RangeRelaxed and
 //     AllRelaxed are faster, but may visit a key more than once.
 //   - Size returns the number of entries.
@@ -699,6 +701,169 @@ func (m *Map[K, V]) Compute(
 	valueFn func(oldValue V, loaded bool) (newValue V, op ComputeOp),
 ) (actual V, ok bool) {
 	return m.doCompute(key, valueFn, nil, 0)
+}
+
+// ComputeRange calls f sequentially for each key and value present in
+// the map and applies the operation returned by f to the entry. If the
+// op returned by f is [UpdateOp], the entry is updated to the returned
+// new value. If it is [DeleteOp], the entry is removed from the map
+// altogether. And finally, if the op is [CancelOp], the entry is left
+// as-is and the returned new value is ignored. ComputeRange panics if
+// f returns an op other than [CancelOp], [UpdateOp] or [DeleteOp].
+//
+// Each update or deletion is atomic with respect to concurrent
+// operations on the same key, and f is called at most once per key.
+// ComputeRange does not necessarily correspond to a consistent snapshot
+// of the Map's contents: if the value for any key is stored or deleted
+// concurrently, ComputeRange may reflect any mapping for that key from
+// any point during the call, and insertions into a newer table version
+// may not be visited.
+//
+// This call locks a hash table bucket while f is executed for the
+// entries in that bucket, and may hold the lock across multiple
+// entries in the bucket chain. It means that modifications on other
+// entries in the bucket will be blocked until f returns. Consider
+// this when the function includes long-running operations.
+//
+// f must not modify the map, including calls to [Map.Store],
+// [Map.Delete], [Map.Compute], [Map.ComputeRange],
+// [Map.DeleteMatching], [Map.Clear] and [Map.LoadOrCompute], or
+// iterate it with [Map.Range], [Map.All] or [ToPlainMap], and it must
+// not wait for another goroutine that does. Such calls may wait for
+// the locked bucket, directly or through a concurrent resize that
+// waits for it, and deadlock. Reads that don't lock buckets, such as
+// [Map.Load], [Map.RangeRelaxed], [Map.AllRelaxed] and [Map.Size], are
+// safe.
+func (m *Map[K, V]) ComputeRange(f func(key K, value V) (newValue V, op ComputeOp)) {
+	var anyBucketEmptied bool
+	table := m.table.Load()
+	for bidx := 0; bidx < len(table.buckets); {
+		rootb := &table.buckets[bidx]
+		rootb.mu.Lock()
+		// The following two checks must go in reverse to what's
+		// in the resize method.
+		if seq := resizeSeq(m.resizeCtl.Load()); seq&1 == 1 {
+			// Resize is in progress. Help with the transfer, then check
+			// this bucket again: the resize may have been cancelled.
+			rootb.mu.Unlock()
+			m.helpResize(seq)
+			continue
+		}
+		if m.newerTableExists(table) {
+			// Someone resized the table. Finish with nested Compute calls
+			// to apply the remaining operations to the current table.
+			rootb.mu.Unlock()
+			m.computeRangeRemaining(table, bidx, f)
+			break
+		}
+		if m.computeRangeBucketLocked(table, bidx, rootb, f) {
+			anyBucketEmptied = true
+		}
+		bidx++
+	}
+	if anyBucketEmptied {
+		m.resize(m.table.Load(), mapShrinkHint)
+	}
+}
+
+// computeRangeBucketLocked applies f to all entries in the bucket chain
+// rooted at rootb while holding its lock. The caller must hold rootb.mu;
+// the lock is released before returning or panicking.
+func (m *Map[K, V]) computeRangeBucketLocked(
+	table *mapTable[K, V],
+	bidx int,
+	rootb *bucketPadded,
+	f func(key K, value V) (newValue V, op ComputeOp),
+) (emptied bool) {
+	var deleted int
+	defer func() {
+		rootb.mu.Unlock()
+		if deleted > 0 {
+			table.addSize(uint64(bidx), -deleted)
+		}
+	}()
+	b := rootb
+	for {
+		for i := range entriesPerMapBucket {
+			eptr := b.entries[i]
+			if eptr == nil {
+				continue
+			}
+			e := (*entry[K, V])(eptr)
+			newValue, op := f(e.key, e.value)
+			switch op {
+			case UpdateOp:
+				newe := new(entry[K, V])
+				newe.key = e.key
+				newe.value = newValue
+				atomic.StorePointer(&b.entries[i], unsafe.Pointer(newe))
+			case DeleteOp:
+				// Deletion.
+				// First we update the hash, then the entry.
+				newmetaw := setByte(b.meta, 0, i)
+				atomic.StoreUint64(&b.meta, newmetaw)
+				atomic.StorePointer(&b.entries[i], nil)
+				deleted++
+				if newmetaw == 0 {
+					emptied = true
+				}
+			case CancelOp:
+				// No-op.
+			default:
+				panic(fmt.Sprintf("unexpected compute op: %d", op))
+			}
+		}
+		if b.next == nil {
+			break
+		}
+		b = (*bucketPadded)(b.next)
+	}
+	return emptied
+}
+
+// computeRangeRemaining finishes ComputeRange using Range-like bucket
+// snapshots of table followed by nested Compute calls on the current
+// table. It is used once the optimization becomes unsafe due to a
+// concurrent resize. It keeps iterating table instead of the current
+// table: each key lives in a single bucket chain of table, so f is
+// called at most once per key. Iterating the new table could revisit
+// entries that were already processed and then copied there.
+func (m *Map[K, V]) computeRangeRemaining(
+	table *mapTable[K, V],
+	startBidx int,
+	f func(key K, value V) (newValue V, op ComputeOp),
+) {
+	bentries := make([]*entry[K, V], 0, 16*entriesPerMapBucket)
+	for bidx := startBidx; bidx < len(table.buckets); bidx++ {
+		rootb := &table.buckets[bidx]
+		b := rootb
+		rootb.mu.Lock()
+		for {
+			for i := range entriesPerMapBucket {
+				if b.entries[i] != nil {
+					bentries = append(bentries, (*entry[K, V])(b.entries[i]))
+				}
+			}
+			if b.next == nil {
+				break
+			}
+			b = (*bucketPadded)(b.next)
+		}
+		rootb.mu.Unlock()
+		for j, e := range bentries {
+			key := e.key
+			m.Compute(key, func(oldValue V, loaded bool) (V, ComputeOp) {
+				if !loaded {
+					return oldValue, CancelOp
+				}
+				return f(key, oldValue)
+			})
+			// Remove the reference to avoid preventing the copied
+			// entries from being GCed until this method finishes.
+			bentries[j] = nil
+		}
+		bentries = bentries[:0]
+	}
 }
 
 // LoadAndDelete deletes the value for a key, returning the previous

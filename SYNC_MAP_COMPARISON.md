@@ -18,7 +18,7 @@ This page compares `xsync.Map` (v4) against the modern `HashTrieMap`-backed `syn
 - **Where `sync.Map` wins in benchmarks:**
   - **Empty and tiny maps (memory):** `sync.Map` uses **48 B** empty and **1.7–2.0 KB** at 16 entries, vs. **~3.0 KB** empty and **3.3–3.4 KB** at 16 entries for `xsync.Map`. However, at **1,000–100,000 entries**, the tables flip: `xsync.Map` uses **2.2x–3.2x less live heap memory** (3.9–4.7 MB vs. 12.6–13.4 MB at 100k entries).
   - **Strict concurrent `Range`:** `sync.Map.Range` is lock-free and scales across cores, beating `xsync.Map.Range` (which acquires per-bucket locks) by up to **5.6x** at 12 CPUs. If relaxed uniqueness during concurrent delete+reinsert is acceptable, lock-free `xsync.Map.RangeRelaxed` is **2.2x–2.6x faster** than `sync.Map.Range` at all core counts.
-- **Beyond benchmarks:** `xsync.Map` provides compile-time generics and a richer atomic API (`Compute`, `LoadOrCompute`, `DeleteMatching`, `Size`, `All`, `RangeRelaxed`), while `sync.Map` is in the standard library, has a usable zero value, and grows/shrinks incrementally without table rehashing.
+- **Beyond benchmarks:** `xsync.Map` provides compile-time generics and a richer atomic API (`Compute`, `ComputeRange`, `LoadOrCompute`, `DeleteMatching`, `Size`, `All`, `RangeRelaxed`), while `sync.Map` is in the standard library, has a usable zero value, and grows/shrinks incrementally without table rehashing.
 
 ---
 
@@ -377,6 +377,7 @@ Measured via `BenchmarkMapMemoryFootprint` (caller-owned key slice excluded so o
 | **Atomic read-modify-write** | `Compute` (update, delete, or cancel under bucket lock; works for **any** `V`) | `CompareAndSwap` / `CompareAndDelete` (requires CAS retry loop; panics if `V` is not comparable) |
 | **Atomic lazy initialization** | `LoadOrCompute` (computes once under contention, supports cancel) | No (use `LoadOrStore` with speculative allocation or external `sync.Once`) |
 | **Bulk conditional delete** | `DeleteMatching` (atomic per-bucket check & delete) | No (must iterate with `Range` + `Delete`, which is non-atomic) |
+| **Atomic bulk update/delete** | `ComputeRange` (update, delete, or cancel every entry; atomic per key) | No (must iterate with `Range` + `Store`/`Delete`, which is non-atomic) |
 | **Approximate size** | `Size()` (O(stripes), no full scan) | No (must count via `Range`, O(N)) |
 | **Go 1.23+ range-over-func iterators** | `All()`, `AllRelaxed()` (`iter.Seq2[K, V]`) | No (`Range` callback only) |
 | **Lock-free fast iteration** | `RangeRelaxed`, `AllRelaxed` (may revisit concurrently re-inserted keys) | `Range` is already lock-free and visits each key at most once |
@@ -395,14 +396,14 @@ Measured via `BenchmarkMapMemoryFootprint` (caller-owned key slice excluded so o
 - **Faster & lower allocation overhead:** 1.3x–2.4x faster on string keys and 1.6x–2.6x faster on int keys across 1–24 CPUs, widening to 2.0x–2.2x on 100k-entry reads, with ~3x–4x fewer bytes allocated per op on writes.
 - **2.2x–3.2x lower live heap memory for populated maps (1,000+ entries):** Compact flat buckets + typed entries avoid `HashTrieMap`'s `indirect`-node and interface-boxing overhead.
 - **Type-safe generics:** Compile-time type checking with zero `any` boxing or runtime type assertions.
-- **Much richer atomic API:** `Compute` handles arbitrary atomic read-modify-write updates (even for non-comparable values like slices or structs containing slices), `LoadOrCompute` avoids redundant expensive initializations, and `DeleteMatching` enables atomic bulk eviction (e.g., TTL caches).
+- **Much richer atomic API:** `Compute` handles arbitrary atomic read-modify-write updates (even for non-comparable values like slices or structs containing slices), `ComputeRange` applies such updates or deletions to all entries atomically per key, `LoadOrCompute` avoids redundant expensive initializations, and `DeleteMatching` enables atomic bulk eviction (e.g., TTL caches).
 - **Ergonomic helpers:** `Size()`, Go 1.23+ `All()`/`AllRelaxed()` iterators, `ToPlainMap`, `Stats()`, `WithPresize`, and `WithGrowOnly`.
 
 **Cons:**
 - **External dependency:** Adds a third-party dependency and requires Go 1.24+.
 - **Not zero-value usable:** Must be constructed via `xsync.NewMap` and shared as a pointer; calling methods on a zero `xsync.Map` panics.
 - **Higher baseline memory for empty/tiny maps:** Allocates ~3.0 KB upfront per map instance (vs. 48 B for an empty `sync.Map`), which matters if you embed thousands of empty or tiny maps.
-- **Locking callbacks can deadlock if misused:** Functions passed to `Compute`, `LoadOrCompute`, and `DeleteMatching` execute while holding a bucket lock — they must be fast and must never modify or iterate the same map.
+- **Locking callbacks can deadlock if misused:** Functions passed to `Compute`, `ComputeRange`, `LoadOrCompute`, and `DeleteMatching` execute while holding a bucket lock — they must be fast and must never modify or iterate the same map.
 - **Table rehashing & lazy shrinking:** Growth triggers cooperative table rehashing (writers help transfer buckets; readers remain non-blocking), and automatic shrinking only triggers when occupancy falls below 1/128 (or on `Clear`).
 - **Strict `Range` acquires per-bucket locks:** Under concurrent scans (4–24 CPUs), `Range`/`All` is slower than `sync.Map.Range` (use lock-free `RangeRelaxed`/`AllRelaxed` when relaxed uniqueness is acceptable).
 
@@ -419,7 +420,7 @@ Measured via `BenchmarkMapMemoryFootprint` (caller-owned key slice excluded so o
 
 **Cons:**
 - **Untyped (`any`):** No compile-time type safety; requires type assertions on every read and incurs interface boxing allocations on writes.
-- **Minimal API:** No `Compute`, `LoadOrCompute`, `DeleteMatching`, `Size`, `All` iterator, presizing, or stats.
+- **Minimal API:** No `Compute`, `ComputeRange`, `LoadOrCompute`, `DeleteMatching`, `Size`, `All` iterator, presizing, or stats.
 - **Limited atomic updates:** `CompareAndSwap` / `CompareAndDelete` require manual CAS retry loops and panic on non-comparable value types (slices, maps, functions, or structs containing them).
 - **Higher latency, allocation rate, and large-map heap usage than `xsync.Map`:** Pointer-chasing across trie levels, interface boxing, and `indirect`-node overhead make it 1.3x–2.6x slower on point operations and 2.2x–3.2x larger in live heap at 1,000–100,000 entries.
 
@@ -430,7 +431,7 @@ Measured via `BenchmarkMapMemoryFootprint` (caller-owned key slice excluded so o
 - **Choose `xsync.Map` when:**
   - Concurrent map throughput, latency, GC pressure, or memory usage on populated maps (1,000+ entries) is on a hot path.
   - You want compile-time generic type safety without writing boilerplate wrappers.
-  - You need atomic per-key read-modify-write (`Compute`), single-evaluation lazy init (`LoadOrCompute`), atomic bulk cleanup (`DeleteMatching`), `Size()`, or `iter.Seq2` iteration (`All()`/`AllRelaxed()`).
+  - You need atomic per-key read-modify-write (`Compute`/`ComputeRange`), single-evaluation lazy init (`LoadOrCompute`), atomic bulk cleanup (`DeleteMatching`), `Size()`, or `iter.Seq2` iteration (`All()`/`AllRelaxed()`).
   - You know approximate capacity ahead of time (`WithPresize`) or have a grow-only map (`WithGrowOnly`).
 - **Choose `sync.Map` (Go 1.24+) when:**
   - You want zero external dependencies and standard-library simplicity.

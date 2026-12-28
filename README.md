@@ -11,7 +11,7 @@ Covered with concurrent stress tests following the approach described [here](htt
 
 | Type | Replaces / Complements | Best For |
 | --- | --- | --- |
-| [`Map`](#map) | `sync.Map`, `sync.RWMutex` + `map` | High-throughput generic concurrent hash map (`Compute`, `LoadOrCompute`, `DeleteMatching`, `Size`, `All`, `RangeRelaxed`) |
+| [`Map`](#map) | `sync.Map`, `sync.RWMutex` + `map` | High-throughput generic concurrent hash map (`Compute`, `ComputeRange`, `LoadOrCompute`, `DeleteMatching`, `Size`, `All`, `RangeRelaxed`) |
 | [`Counter`](#counter) | `atomic.Int64` | High-contention `int64` counters updated concurrently by many goroutines (`LongAdder`-style striped counter) |
 | [`RBMutex`](#rbmutex) | `sync.RWMutex` | Heavily read-biased critical sections on multicore machines (BRAVO algorithm) |
 | [`MPMCQueue`](#mpmcqueue) | Buffered `chan` | Bounded multi-producer, multi-consumer ring buffer scaling across many cores |
@@ -59,7 +59,7 @@ All data structures must be created with their `New*` functions and must not be 
 
 ### Map
 
-A `Map` is a concurrent hash table-based map. It follows the interface of `sync.Map` with a number of valuable extensions like `Compute`, `LoadOrCompute`, `DeleteMatching`, `Size`, and `All`. See [`xsync.Map` vs. `sync.Map`](SYNC_MAP_COMPARISON.md) for a detailed performance, memory, API, and trade-off comparison against modern Go's `HashTrieMap`-based `sync.Map`.
+A `Map` is a concurrent hash table-based map. It follows the interface of `sync.Map` with a number of valuable extensions like `Compute`, `ComputeRange`, `LoadOrCompute`, `DeleteMatching`, `Size`, and `All`. See [`xsync.Map` vs. `sync.Map`](SYNC_MAP_COMPARISON.md) for a detailed performance, memory, API, and trade-off comparison against modern Go's `HashTrieMap`-based `sync.Map`.
 
 ```go
 m := xsync.NewMap[string, string]()
@@ -81,6 +81,17 @@ m.Compute("foo", func(oldValue int, loaded bool) (newValue int, op xsync.Compute
 })
 ```
 
+`ComputeRange` applies a function to every entry in the map, atomically updating or deleting each entry:
+
+```go
+m.ComputeRange(func(key string, value int) (newValue int, op xsync.ComputeOp) {
+	if value < 10 {
+		return 0, xsync.DeleteOp
+	}
+	return value + 1, xsync.UpdateOp
+})
+```
+
 `LoadOrCompute` returns the value for a key, computing and storing it first if the key is missing. If multiple goroutines request the same missing key at once, the value is not computed over and over: as soon as one of them stores a value, the rest get it without calling their functions:
 
 ```go
@@ -89,7 +100,7 @@ v, loaded := m.LoadOrCompute("bar", func() (newValue int, cancel bool) {
 })
 ```
 
-The functions passed to `Compute`, `LoadOrCompute` and `DeleteMatching` are called while a part of the map is locked. They must be short, and they must not modify or iterate the same map, as that leads to a deadlock.
+The functions passed to `Compute`, `ComputeRange`, `LoadOrCompute` and `DeleteMatching` are called while a part of the map is locked. They must be short, and they must not modify or iterate the same map, as that leads to a deadlock.
 
 `Map` uses a modified version of Cache-Line Hash Table (CLHT) data structure: https://github.com/LPD-EPFL/CLHT
 

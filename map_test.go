@@ -60,6 +60,43 @@ func runParallel(b *testing.B, benchFn func(pb *testing.PB)) {
 	b.ReportMetric(opsPerSec, "ops/s")
 }
 
+const testPanicVal = "at the disco"
+
+func expectPanic(t *testing.T, fn func()) {
+	t.Helper()
+	var recovered any
+	func() {
+		defer func() {
+			recovered = recover()
+		}()
+		fn()
+	}()
+	if recovered != testPanicVal {
+		t.Fatalf("recovered %v, expected %q", recovered, testPanicVal)
+	}
+}
+
+func expectGoexit(t *testing.T, fn func()) {
+	t.Helper()
+	exited := make(chan bool, 1)
+	go func() {
+		returned := false
+		defer func() {
+			exited <- !returned
+		}()
+		fn()
+		returned = true
+	}()
+	select {
+	case didGoexit := <-exited:
+		if !didGoexit {
+			t.Fatal("callback did not exit via runtime.Goexit")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for runtime.Goexit goroutine")
+	}
+}
+
 func TestMap_BucketStructSize(t *testing.T) {
 	size := unsafe.Sizeof(BucketPadded{})
 	if size != 64 {
@@ -1175,6 +1212,636 @@ func TestMapCompute_InvalidOp(t *testing.T) {
 	m.Store("barbaz", 84)
 	if v, _ := m.Load("foobar"); v != 84 {
 		t.Fatalf("map should remain usable after invalid op panic: %d", v)
+	}
+}
+
+func TestMapComputeRange_InvalidOp(t *testing.T) {
+	m := NewMap[string, int]()
+	m.Store("foobar", 42)
+
+	// An invalid op for an existing key must panic instead of
+	// being ignored as if CancelOp were returned.
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic for invalid ComputeOp")
+			}
+		}()
+		m.ComputeRange(func(key string, value int) (int, ComputeOp) {
+			return 84, ComputeOp(42)
+		})
+	}()
+	if v, ok := m.Load("foobar"); !ok || v != 42 {
+		t.Fatalf("value should be unchanged after invalid op: %d, %v", v, ok)
+	}
+	if size := m.Size(); size != 1 {
+		t.Fatalf("size should be 1 after invalid op: %d", size)
+	}
+
+	// The bucket lock must not be leaked by the panic: the map
+	// remains usable for writes to the same key.
+	m.Store("foobar", 84)
+	if v, ok := m.Load("foobar"); !ok || v != 84 {
+		t.Fatalf("map should remain usable after invalid op panic: %d, %v", v, ok)
+	}
+}
+
+func TestMapComputeRange_EmptyMap(t *testing.T) {
+	m := NewMap[string, int]()
+	calls := 0
+	m.ComputeRange(func(key string, value int) (int, ComputeOp) {
+		calls++
+		return value, CancelOp
+	})
+	if calls != 0 {
+		t.Fatalf("expected f not to be called, got %d calls", calls)
+	}
+	if size := m.Size(); size != 0 {
+		t.Fatalf("expected size 0, got %d", size)
+	}
+}
+
+func TestMapComputeRange_CancelOp(t *testing.T) {
+	const numEntries = 1000
+	m := NewMap[string, int]()
+	for i := range numEntries {
+		m.Store(strconv.Itoa(i), i)
+	}
+	calls := 0
+	m.ComputeRange(func(key string, value int) (int, ComputeOp) {
+		if key != strconv.Itoa(value) {
+			t.Fatalf("got unexpected key/value: %v/%v", key, value)
+		}
+		calls++
+		return value + 1, CancelOp
+	})
+	if calls != numEntries {
+		t.Fatalf("expected %d calls, got %d", numEntries, calls)
+	}
+	if size := m.Size(); size != numEntries {
+		t.Fatalf("expected size %d, got %d", numEntries, size)
+	}
+	for i := range numEntries {
+		v, ok := m.Load(strconv.Itoa(i))
+		if !ok || v != i {
+			t.Fatalf("expected (%d, true), got (%d, %v) for %d", i, v, ok, i)
+		}
+	}
+}
+
+func TestMapComputeRange_UpdateOp(t *testing.T) {
+	const numEntries = 1000
+	m := NewMap[string, int]()
+	for i := range numEntries {
+		m.Store(strconv.Itoa(i), i)
+	}
+	calls := 0
+	m.ComputeRange(func(key string, value int) (int, ComputeOp) {
+		if key != strconv.Itoa(value) {
+			t.Fatalf("got unexpected key/value: %v/%v", key, value)
+		}
+		calls++
+		return value*2 + 1, UpdateOp
+	})
+	if calls != numEntries {
+		t.Fatalf("expected %d calls, got %d", numEntries, calls)
+	}
+	if size := m.Size(); size != numEntries {
+		t.Fatalf("expected size %d, got %d", numEntries, size)
+	}
+	for i := range numEntries {
+		v, ok := m.Load(strconv.Itoa(i))
+		if !ok || v != i*2+1 {
+			t.Fatalf("expected (%d, true), got (%d, %v) for %d", i*2+1, v, ok, i)
+		}
+	}
+}
+
+func TestMapComputeRange_DeleteOp(t *testing.T) {
+	const numEntries = 1000
+	m := NewMap[int, int]()
+	for i := range numEntries {
+		m.Store(i, i)
+	}
+	calls := 0
+	m.ComputeRange(func(key int, value int) (int, ComputeOp) {
+		calls++
+		if key%2 == 0 {
+			return 42, DeleteOp
+		}
+		return 42, CancelOp
+	})
+	if calls != numEntries {
+		t.Fatalf("expected %d calls, got %d", numEntries, calls)
+	}
+	if size := m.Size(); size != numEntries/2 {
+		t.Fatalf("expected size %d, got %d", numEntries/2, size)
+	}
+	for i := range numEntries {
+		v, ok := m.Load(i)
+		if i%2 == 0 {
+			if ok {
+				t.Fatalf("key %d should have been deleted", i)
+			}
+			continue
+		}
+		if !ok || v != i {
+			t.Fatalf("expected (%d, true), got (%d, %v) for %d", i, v, ok, i)
+		}
+	}
+
+	calls = 0
+	m.ComputeRange(func(key int, value int) (int, ComputeOp) {
+		calls++
+		return 42, DeleteOp
+	})
+	if calls != numEntries/2 {
+		t.Fatalf("expected %d calls, got %d", numEntries/2, calls)
+	}
+	if size := m.Size(); size != 0 {
+		t.Fatalf("expected size 0, got %d", size)
+	}
+	rangeCount := 0
+	m.Range(func(key int, value int) bool {
+		rangeCount++
+		return true
+	})
+	if rangeCount != 0 {
+		t.Fatalf("expected empty map, got %d entries", rangeCount)
+	}
+}
+
+func TestMapComputeRange_OverflowBuckets(t *testing.T) {
+	const numEntries = 13
+	m := NewMap[int, int]()
+	keys := make([]int, 0, numEntries)
+	indexByKey := make(map[int]int, numEntries)
+	for key := 0; len(keys) < numEntries; key++ {
+		if MapBucketIndex(m, key) != 0 {
+			continue
+		}
+		idx := len(keys)
+		keys = append(keys, key)
+		indexByKey[key] = idx
+		m.Store(key, idx)
+	}
+	if stats := m.Stats(); stats.TotalBuckets <= stats.RootBuckets {
+		t.Fatalf("expected overflow buckets, got %d total vs %d root", stats.TotalBuckets, stats.RootBuckets)
+	}
+
+	calls := 0
+	m.ComputeRange(func(key int, value int) (int, ComputeOp) {
+		calls++
+		idx := indexByKey[key]
+		if idx != value {
+			t.Fatalf("got unexpected key/value: %d/%d", key, value)
+		}
+		switch idx % 3 {
+		case 0:
+			return 42, DeleteOp
+		case 1:
+			return value + 100, UpdateOp
+		default:
+			return value + 100, CancelOp
+		}
+	})
+	if calls != numEntries {
+		t.Fatalf("expected %d calls, got %d", numEntries, calls)
+	}
+	const expectedSize = numEntries - 5
+	if size := m.Size(); size != expectedSize {
+		t.Fatalf("expected size %d, got %d", expectedSize, size)
+	}
+	for idx, key := range keys {
+		v, ok := m.Load(key)
+		switch idx % 3 {
+		case 0:
+			if ok {
+				t.Fatalf("key %d should have been deleted", key)
+			}
+		case 1:
+			if !ok || v != idx+100 {
+				t.Fatalf("expected (%d, true), got (%d, %v) for %d", idx+100, v, ok, key)
+			}
+		default:
+			if !ok || v != idx {
+				t.Fatalf("expected (%d, true), got (%d, %v) for %d", idx, v, ok, key)
+			}
+		}
+	}
+
+	calls = 0
+	m.ComputeRange(func(key int, value int) (int, ComputeOp) {
+		calls++
+		return 0, DeleteOp
+	})
+	if calls != expectedSize {
+		t.Fatalf("expected %d calls, got %d", expectedSize, calls)
+	}
+	if size := m.Size(); size != 0 {
+		t.Fatalf("expected size 0, got %d", size)
+	}
+}
+
+func TestMapComputeRange_NilValue(t *testing.T) {
+	m := NewMap[string, *int]()
+	zero := 0
+	m.Store("nil", nil)
+	m.Store("zero", &zero)
+	calls := 0
+	m.ComputeRange(func(key string, value *int) (*int, ComputeOp) {
+		calls++
+		switch key {
+		case "nil":
+			if value != nil {
+				t.Fatalf("expected nil value, got %v", *value)
+			}
+		case "zero":
+			if value == nil || *value != 0 {
+				t.Fatalf("expected pointer to 0, got %v", value)
+			}
+		default:
+			t.Fatalf("unexpected key %q", key)
+		}
+		return value, CancelOp
+	})
+	if calls != 2 {
+		t.Fatalf("expected 2 calls, got %d", calls)
+	}
+	if size := m.Size(); size != 2 {
+		t.Fatalf("expected size 2, got %d", size)
+	}
+
+	newValue := 42
+	m.ComputeRange(func(key string, value *int) (*int, ComputeOp) {
+		if key == "nil" {
+			return nil, UpdateOp
+		}
+		return &newValue, UpdateOp
+	})
+	if v, ok := m.Load("nil"); !ok || v != nil {
+		t.Fatalf("expected (nil, true), got (%v, %v)", v, ok)
+	}
+	if v, ok := m.Load("zero"); !ok || v == nil || *v != newValue {
+		t.Fatalf("expected (%d, true), got (%v, %v)", newValue, v, ok)
+	}
+	if size := m.Size(); size != 2 {
+		t.Fatalf("expected size 2, got %d", size)
+	}
+
+	m.ComputeRange(func(key string, value *int) (*int, ComputeOp) {
+		return nil, DeleteOp
+	})
+	if size := m.Size(); size != 0 {
+		t.Fatalf("expected size 0, got %d", size)
+	}
+}
+
+func TestMapComputeRange_CallbackPanicReleasesLock(t *testing.T) {
+	modes := []struct {
+		name  string
+		abort func()
+		run   func(*testing.T, func())
+	}{
+		{name: "panic", abort: func() { panic(testPanicVal) }, run: expectPanic},
+		{name: "goexit", abort: func() { runtime.Goexit() }, run: expectGoexit},
+	}
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			m := NewMap[int, int]()
+			keys := make([]int, 0, 4)
+			for key := 0; len(keys) < 4; key++ {
+				if MapBucketIndex(m, key) != 0 {
+					continue
+				}
+				idx := len(keys)
+				keys = append(keys, key)
+				m.Store(key, idx+1)
+			}
+			calls := 0
+			mode.run(t, func() {
+				m.ComputeRange(func(key int, value int) (int, ComputeOp) {
+					calls++
+					if calls <= 2 {
+						return 0, DeleteOp
+					}
+					mode.abort()
+					return value, CancelOp
+				})
+			})
+			if calls != 3 {
+				t.Fatalf("expected 3 calls, got %d", calls)
+			}
+			if size := m.Size(); size != 2 {
+				t.Fatalf("expected size 2, got %d", size)
+			}
+			for i := range 2 {
+				if _, ok := m.Load(keys[i]); ok {
+					t.Fatalf("key %d should have been deleted", keys[i])
+				}
+			}
+			for i := 2; i < 4; i++ {
+				if v, ok := m.Load(keys[i]); !ok || v != i+1 {
+					t.Fatalf("expected (%d, true), got (%d, %v) for %d", i+1, v, ok, keys[i])
+				}
+			}
+			done := make(chan struct{})
+			go func() {
+				m.Compute(keys[2], func(old int, loaded bool) (int, ComputeOp) {
+					return old + 1, UpdateOp
+				})
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("deadlock: bucket lock was not released")
+			}
+			if v, ok := m.Load(keys[2]); !ok || v != 4 {
+				t.Fatalf("expected (4, true), got (%d, %v)", v, ok)
+			}
+		})
+	}
+}
+
+func TestMapComputeRange_ConcurrentResize(t *testing.T) {
+	const (
+		numBaseKeys  = 16
+		numExtraKeys = 2000
+		numUpdaters  = 4
+		numIters     = 20
+		numLoaders   = 2
+	)
+	m := NewMap[int, int]()
+	for i := range numBaseKeys {
+		m.Store(i, 0)
+	}
+
+	ready := make(chan struct{})
+	stop := make(chan struct{})
+	var readyOnce sync.Once
+
+	var resizerWG sync.WaitGroup
+	resizerWG.Add(1)
+	go func() {
+		defer resizerWG.Done()
+		firstCycle := true
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			for i := range numExtraKeys {
+				m.Store(numBaseKeys+i, 0)
+				if firstCycle && i == numExtraKeys/2 {
+					readyOnce.Do(func() { close(ready) })
+				}
+			}
+			firstCycle = false
+			for i := range numExtraKeys {
+				m.Delete(numBaseKeys + i)
+			}
+		}
+	}()
+
+	var loaderWG sync.WaitGroup
+	for range numLoaders {
+		loaderWG.Add(1)
+		go func() {
+			defer loaderWG.Done()
+			<-ready
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				for i := range numBaseKeys {
+					v, ok := m.Load(i)
+					if !ok {
+						t.Errorf("base key %d is missing", i)
+						return
+					}
+					if v < 0 || v > numUpdaters*numIters {
+						t.Errorf("unexpected value %d for base key %d", v, i)
+						return
+					}
+				}
+				runtime.Gosched()
+			}
+		}()
+	}
+
+	var deleterWG sync.WaitGroup
+	deleterWG.Add(1)
+	go func() {
+		defer deleterWG.Done()
+		<-ready
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			m.ComputeRange(func(key int, value int) (int, ComputeOp) {
+				if key >= numBaseKeys {
+					return 0, DeleteOp
+				}
+				return value, CancelOp
+			})
+			runtime.Gosched()
+		}
+	}()
+
+	var updaterWG sync.WaitGroup
+	var totalCalls atomic.Int64
+	for range numUpdaters {
+		updaterWG.Add(1)
+		go func() {
+			defer updaterWG.Done()
+			<-ready
+			for range numIters {
+				seen := make(map[int]struct{}, numBaseKeys)
+				m.ComputeRange(func(key int, value int) (int, ComputeOp) {
+					if _, dup := seen[key]; dup {
+						t.Errorf("key %d visited more than once", key)
+					}
+					seen[key] = struct{}{}
+					return value + 1, UpdateOp
+				})
+				totalCalls.Add(1)
+			}
+		}()
+	}
+
+	updaterWG.Wait()
+	close(stop)
+	loaderWG.Wait()
+	deleterWG.Wait()
+	resizerWG.Wait()
+
+	expectedCalls := int64(numUpdaters * numIters)
+	if calls := totalCalls.Load(); calls != expectedCalls {
+		t.Fatalf("expected %d compute range calls, got %d", expectedCalls, calls)
+	}
+	for i := range numBaseKeys {
+		v, ok := m.Load(i)
+		if !ok || v != int(expectedCalls) {
+			t.Fatalf("expected (%d, true), got (%d, %v) for base key %d", expectedCalls, v, ok, i)
+		}
+	}
+	if size := m.Size(); size != numBaseKeys {
+		t.Fatalf("expected size %d, got %d", numBaseKeys, size)
+	}
+	stats := m.Stats()
+	if stats.TotalGrowths == 0 {
+		t.Fatal("expected at least one table growth")
+	}
+	if stats.TotalShrinks == 0 {
+		t.Fatal("expected at least one table shrink")
+	}
+}
+
+func TestMapComputeRange_NewerTableFallback(t *testing.T) {
+	m := NewMap[int, int]()
+	findKey := func(bucket uint64, start int) int {
+		t.Helper()
+		for key := start; ; key++ {
+			if MapBucketIndex(m, key) == bucket {
+				return key
+			}
+		}
+	}
+	key0 := findKey(0, 0)
+	key1 := findKey(1, key0+1)
+	m.Store(key0, 0)
+	m.Store(key1, 0)
+
+	var calls int
+	var cleared bool
+	m.ComputeRange(func(key, value int) (int, ComputeOp) {
+		calls++
+		if !cleared {
+			cleared = true
+			if key != key0 {
+				t.Fatalf("expected first callback for key %d, got %d", key0, key)
+			}
+			// Clear takes no bucket locks, and the stores go into the new
+			// table while ComputeRange holds a lock on the old one.
+			m.Clear()
+			m.Store(key0, 10)
+			m.Store(key1, 10)
+			return value, CancelOp
+		}
+		if key != key1 {
+			t.Fatalf("expected second callback for key %d, got %d", key1, key)
+		}
+		return value + 1, UpdateOp
+	})
+	if calls != 2 {
+		t.Fatalf("expected 2 calls, got %d", calls)
+	}
+	if v, ok := m.Load(key0); !ok || v != 10 {
+		t.Fatalf("expected (10, true), got (%d, %v) for key %d", v, ok, key0)
+	}
+	if v, ok := m.Load(key1); !ok || v != 11 {
+		t.Fatalf("expected (11, true), got (%d, %v) for key %d", v, ok, key1)
+	}
+}
+
+func TestMapComputeRange_CancelledResizeStillShrinks(t *testing.T) {
+	const numEntries = 1500
+	m := NewMap[int, int]()
+	for i := range numEntries {
+		m.Store(i, i)
+	}
+	rootBuckets := m.Stats().RootBuckets
+	if rootBuckets <= DefaultMinMapTableLen {
+		t.Fatalf("expected table to grow, got %d root buckets", rootBuckets)
+	}
+	keysByBucket := make(map[uint64][]int)
+	m.Range(func(key, value int) bool {
+		bidx := MapBucketIndex(m, key)
+		keysByBucket[bidx] = append(keysByBucket[bidx], key)
+		return true
+	})
+	// Keep a key in the last nonempty bucket before the final bucket, and
+	// empty all the buckets after it so a fallback has nothing to delete.
+	var targetBucket uint64
+	foundTarget := false
+	for bidx := range keysByBucket {
+		if bidx >= uint64(rootBuckets-1) {
+			continue
+		}
+		if !foundTarget || bidx > targetBucket {
+			targetBucket = bidx
+			foundTarget = true
+		}
+	}
+	if !foundTarget {
+		t.Fatalf("expected a nonempty bucket before bucket %d", rootBuckets-1)
+	}
+	var keepKey int
+	foundLowerBucket := false
+	for bidx, keys := range keysByBucket {
+		if bidx < targetBucket {
+			foundLowerBucket = true
+		}
+		if bidx == targetBucket {
+			keepKey = keys[0]
+		}
+	}
+	if !foundLowerBucket {
+		t.Fatalf("expected a nonempty bucket before bucket %d", targetBucket)
+	}
+	for bidx, keys := range keysByBucket {
+		if bidx > targetBucket {
+			for _, key := range keys {
+				m.Delete(key)
+			}
+		}
+	}
+
+	resizeSeqCh := make(chan uint64, 1)
+	var resizeStarted bool
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.ComputeRange(func(key, value int) (int, ComputeOp) {
+			if key == keepKey {
+				if !resizeStarted {
+					resizeStarted = true
+					resizeSeqCh <- MapStartResize(m)
+				}
+				return value, CancelOp
+			}
+			return 0, DeleteOp
+		})
+	}()
+
+	seq := <-resizeSeqCh
+	if !waitForTestGoroutineToSleepIn(t, "waitForNextTable", done) {
+		MapEndResize(m, seq)
+		<-done
+		t.Fatal("ComputeRange did not wait for the resize")
+	}
+	// Cancel the resize without publishing a next table.
+	MapEndResize(m, seq)
+	<-done
+
+	stats := m.Stats()
+	if stats.TotalShrinks != 1 {
+		t.Fatalf("expected 1 shrink, got %d", stats.TotalShrinks)
+	}
+	if stats.RootBuckets != rootBuckets/2 {
+		t.Fatalf("expected %d root buckets, got %d", rootBuckets/2, stats.RootBuckets)
+	}
+	if stats.Size != 1 {
+		t.Fatalf("expected size 1, got %d", stats.Size)
+	}
+	if v, ok := m.Load(keepKey); !ok || v != keepKey {
+		t.Fatalf("expected (%d, true), got (%d, %v) for key %d", keepKey, v, ok, keepKey)
 	}
 }
 
@@ -2520,43 +3187,6 @@ func TestToPlainMap(t *testing.T) {
 }
 
 func TestMapCallbackPanicReleasesLock(t *testing.T) {
-	const panicVal = "at the disco"
-
-	expectPanic := func(t *testing.T, fn func()) {
-		t.Helper()
-		var recovered any
-		func() {
-			defer func() {
-				recovered = recover()
-			}()
-			fn()
-		}()
-		if recovered != panicVal {
-			t.Fatalf("recovered %v, expected %q", recovered, panicVal)
-		}
-	}
-
-	expectGoexit := func(t *testing.T, fn func()) {
-		t.Helper()
-		exited := make(chan bool, 1)
-		go func() {
-			returned := false
-			defer func() {
-				exited <- !returned
-			}()
-			fn()
-			returned = true
-		}()
-		select {
-		case didGoexit := <-exited:
-			if !didGoexit {
-				t.Fatal("callback did not exit via runtime.Goexit")
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("timeout waiting for runtime.Goexit goroutine")
-		}
-	}
-
 	assertBucketUnlocked := func(t *testing.T, m *Map[string, int], key string, wantVal int) {
 		t.Helper()
 		done := make(chan struct{})
@@ -2605,7 +3235,7 @@ func TestMapCallbackPanicReleasesLock(t *testing.T) {
 	}{
 		{
 			name:  "panic",
-			abort: func() { panic(panicVal) },
+			abort: func() { panic(testPanicVal) },
 			run:   expectPanic,
 		},
 		{
@@ -3409,6 +4039,68 @@ func BenchmarkMapCompute(b *testing.B) {
 				})
 			}
 		})
+	}
+}
+
+func BenchmarkMapComputeRange(b *testing.B) {
+	impls := []struct {
+		name            string
+		useComputeRange bool
+	}{
+		{"compute-range", true},
+		{"range-nested-compute", false},
+	}
+	ops := []struct {
+		name string
+		op   ComputeOp
+	}{
+		{"UpdateOp", UpdateOp},
+		{"CancelOp", CancelOp},
+		{"DeleteOp", DeleteOp},
+	}
+	for _, impl := range impls {
+		for _, test := range ops {
+			b.Run("impl="+impl.name+"/op="+test.name, func(b *testing.B) {
+				newMap := func() *Map[string, int] {
+					m := NewMap[string, int](WithPresize(benchmarkNumEntries))
+					for i := range benchmarkNumEntries {
+						m.Store(benchmarkKeys[i], i)
+					}
+					return m
+				}
+				m := newMap()
+				computeRangeFn := func(key string, value int) (int, ComputeOp) {
+					switch test.op {
+					case UpdateOp:
+						return value + 1, UpdateOp
+					case DeleteOp:
+						return 0, DeleteOp
+					default:
+						return value, CancelOp
+					}
+				}
+				rangeFn := func(key string, value int) bool {
+					m.Compute(key, func(oldValue int, loaded bool) (int, ComputeOp) {
+						if !loaded {
+							return oldValue, CancelOp
+						}
+						return computeRangeFn(key, oldValue)
+					})
+					return true
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					if test.op == DeleteOp {
+						m = newMap()
+					}
+					if impl.useComputeRange {
+						m.ComputeRange(computeRangeFn)
+					} else {
+						m.Range(rangeFn)
+					}
+				}
+			})
+		}
 	}
 }
 
