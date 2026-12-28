@@ -302,7 +302,9 @@ func benchmarkSPSCQueueProdCons(b *testing.B, queueSize, localWork int) {
 				}
 			}
 		}
-		q.TryEnqueue(0)
+		for !q.TryEnqueue(0) {
+			runtime.Gosched()
+		}
 		c <- foo == 42
 	}()
 
