@@ -92,6 +92,8 @@ m.ComputeRange(func(key string, value int) (newValue int, op xsync.ComputeOp) {
 })
 ```
 
+Return `xsync.StopOp` from a `ComputeRange` callback to stop iteration early. The current entry remains unchanged and any updates or deletions already applied are kept. `StopOp` is not supported by `Compute`, which panics if it is returned there.
+
 `LoadOrCompute` returns the value for a key, computing and storing it first if the key is missing. If multiple goroutines request the same missing key at once, the value is not computed over and over: as soon as one of them stores a value, the rest get it without calling their functions:
 
 ```go
