@@ -58,7 +58,8 @@ const (
 // ComputeOp is returned by the functions passed to [Map.Compute] and
 // [Map.ComputeRange] and tells what to do with the entry: update it
 // ([UpdateOp]), delete it ([DeleteOp]) or leave it as it is
-// ([CancelOp]).
+// ([CancelOp]). [Map.ComputeRange] additionally accepts [StopOp]
+// to leave the current entry as it is and stop the iteration.
 type ComputeOp int
 
 const (
@@ -72,6 +73,10 @@ const (
 	UpdateOp
 	// DeleteOp signals to always delete the entry from the map.
 	DeleteOp
+	// StopOp signals to leave the current entry as it is and stop the
+	// iteration. Changes that were already applied are kept.
+	// It is only supported by [Map.ComputeRange].
+	StopOp
 )
 
 type loadOp int
@@ -664,7 +669,7 @@ func (m *Map[K, V]) LoadOrCompute(
 // the value deleted by this call or, if there was nothing to
 // delete, the zero value. valueFn is called exactly once. Compute
 // panics if valueFn returns an op other than [CancelOp], [UpdateOp]
-// or [DeleteOp].
+// or [DeleteOp], including [StopOp].
 //
 // For example, the following call increments a counter stored
 // under the key, starting from zero if the key is not present:
@@ -707,9 +712,11 @@ func (m *Map[K, V]) Compute(
 // the map and applies the operation returned by f to the entry. If the
 // op returned by f is [UpdateOp], the entry is updated to the returned
 // new value. If it is [DeleteOp], the entry is removed from the map
-// altogether. And finally, if the op is [CancelOp], the entry is left
-// as-is and the returned new value is ignored. ComputeRange panics if
-// f returns an op other than [CancelOp], [UpdateOp] or [DeleteOp].
+// altogether. If the op is [CancelOp], the entry is left as-is and the
+// returned new value is ignored. [StopOp] also leaves the current entry
+// as-is, but stops the iteration immediately, keeping any changes
+// already applied. ComputeRange panics if f returns an op other than
+// [CancelOp], [UpdateOp], [DeleteOp] or [StopOp].
 //
 // Each update or deletion is atomic with respect to concurrent
 // operations on the same key, and f is called at most once per key.
@@ -756,8 +763,12 @@ func (m *Map[K, V]) ComputeRange(f func(key K, value V) (newValue V, op ComputeO
 			m.computeRangeRemaining(table, bidx, f)
 			break
 		}
-		if m.computeRangeBucketLocked(table, bidx, rootb, f) {
+		emptied, stopped := m.computeRangeBucketLocked(table, bidx, rootb, f)
+		if emptied {
 			anyBucketEmptied = true
+		}
+		if stopped {
+			break
 		}
 		bidx++
 	}
@@ -768,13 +779,14 @@ func (m *Map[K, V]) ComputeRange(f func(key K, value V) (newValue V, op ComputeO
 
 // computeRangeBucketLocked applies f to all entries in the bucket chain
 // rooted at rootb while holding its lock. The caller must hold rootb.mu;
-// the lock is released before returning or panicking.
+// the lock is released before returning or panicking. It reports an
+// emptied bucket and whether f requested an early stop independently.
 func (m *Map[K, V]) computeRangeBucketLocked(
 	table *mapTable[K, V],
 	bidx int,
 	rootb *bucketPadded,
 	f func(key K, value V) (newValue V, op ComputeOp),
-) (emptied bool) {
+) (emptied, stopped bool) {
 	var deleted int
 	defer func() {
 		rootb.mu.Unlock()
@@ -809,6 +821,8 @@ func (m *Map[K, V]) computeRangeBucketLocked(
 				}
 			case CancelOp:
 				// No-op.
+			case StopOp:
+				return emptied, true
 			default:
 				panic(fmt.Sprintf("unexpected compute op: %d", op))
 			}
@@ -818,7 +832,7 @@ func (m *Map[K, V]) computeRangeBucketLocked(
 		}
 		b = (*bucketPadded)(b.next)
 	}
-	return emptied
+	return emptied, false
 }
 
 // computeRangeRemaining finishes ComputeRange using Range-like bucket
@@ -852,15 +866,26 @@ func (m *Map[K, V]) computeRangeRemaining(
 		rootb.mu.Unlock()
 		for j, e := range bentries {
 			key := e.key
+			stopped := false
 			m.Compute(key, func(oldValue V, loaded bool) (V, ComputeOp) {
 				if !loaded {
 					return oldValue, CancelOp
 				}
-				return f(key, oldValue)
+				newValue, op := f(key, oldValue)
+				if op == StopOp {
+					// StopOp is a range operation; Compute itself must
+					// reject it. Cancel the point operation, then stop.
+					stopped = true
+					return oldValue, CancelOp
+				}
+				return newValue, op
 			})
 			// Remove the reference to avoid preventing the copied
 			// entries from being GCed until this method finishes.
 			bentries[j] = nil
+			if stopped {
+				return
+			}
 		}
 		bentries = bentries[:0]
 	}

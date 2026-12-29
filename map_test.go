@@ -1289,6 +1289,312 @@ func TestMapComputeRange_CancelOp(t *testing.T) {
 	}
 }
 
+func TestMapComputeRange_StopOpStopsWithinBucket(t *testing.T) {
+	// Stop in an overflow bucket after emptying the root and deleting
+	// a further entry in the same bucket chain.
+	const deleteCount = EntriesPerMapBucket + 1
+	m := NewMap[int, int]()
+	keys := make([]int, 0, deleteCount+3)
+	for key := 0; len(keys) < deleteCount+2; key++ {
+		if MapBucketIndex(m, key) == 0 {
+			keys = append(keys, key)
+			m.Store(key, key)
+		}
+	}
+	for key := 0; ; key++ {
+		if MapBucketIndex(m, key) == 1 {
+			keys = append(keys, key)
+			m.Store(key, key)
+			break
+		}
+	}
+	if stats := m.Stats(); stats.TotalBuckets <= stats.RootBuckets {
+		t.Fatal("expected an overflow bucket")
+	}
+	var calls int
+	var stopKey int
+	deleted := make(map[int]bool)
+	m.ComputeRange(func(key, value int) (int, ComputeOp) {
+		calls++
+		if calls <= deleteCount {
+			deleted[key] = true
+			return 0, DeleteOp
+		}
+		stopKey = key
+		return -1, StopOp
+	})
+	if calls != deleteCount+1 {
+		t.Fatalf("expected %d callbacks, got %d", deleteCount+1, calls)
+	}
+	if MapBucketIndex(m, stopKey) != 0 {
+		t.Fatalf("expected stop in the same bucket as deletions, key %d", stopKey)
+	}
+	if size := m.Size(); size != len(keys)-deleteCount {
+		t.Fatalf("expected size %d, got %d", len(keys)-deleteCount, size)
+	}
+	for _, key := range keys {
+		v, ok := m.Load(key)
+		if deleted[key] {
+			if ok {
+				t.Fatalf("deleted key %d is still present", key)
+			}
+		} else if !ok || v != key {
+			t.Fatalf("expected (%d, true), got (%d, %v)", key, v, ok)
+		}
+	}
+	// The bucket containing the stop entry must have been unlocked.
+	done := make(chan struct{})
+	go func() {
+		m.Store(stopKey, 42)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("deadlock: stop entry bucket was not unlocked")
+	}
+	if v, ok := m.Load(stopKey); !ok || v != 42 {
+		t.Fatalf("expected (42, true), got (%d, %v)", v, ok)
+	}
+}
+
+func TestMapComputeRange_StopOpKeepsPriorUpdates(t *testing.T) {
+	m := NewMap[int, int]()
+	for i := range 10 {
+		m.Store(i, i)
+	}
+	updated := make(map[int]bool)
+	calls := 0
+	m.ComputeRange(func(key, value int) (int, ComputeOp) {
+		calls++
+		if calls <= 2 {
+			updated[key] = true
+			return value + 100, UpdateOp
+		}
+		return -1, StopOp
+	})
+	if calls != 3 || m.Size() != 10 {
+		t.Fatalf("expected 3 callbacks and size 10, got %d and %d", calls, m.Size())
+	}
+	for key := range 10 {
+		want := key
+		if updated[key] {
+			want += 100
+		}
+		if v, ok := m.Load(key); !ok || v != want {
+			t.Fatalf("expected (%d, true) for key %d, got (%d, %v)", want, key, v, ok)
+		}
+	}
+}
+
+func TestMapComputeRange_StopOpStillShrinks(t *testing.T) {
+	const numEntries = 1500
+	// The shrink threshold is deliberately sparse; leave only a handful
+	// of entries so that a shrink is actually due before the early stop.
+	const deleteCount = numEntries - 5
+	m := NewMap[int, int]()
+	for i := range numEntries {
+		m.Store(i, i)
+	}
+	roots := m.Stats().RootBuckets
+	if roots <= DefaultMinMapTableLen {
+		t.Fatalf("expected a grown table, got %d root buckets", roots)
+	}
+	deleted := make(map[int]bool, deleteCount)
+	calls := 0
+	m.ComputeRange(func(key, value int) (int, ComputeOp) {
+		calls++
+		if calls <= deleteCount {
+			deleted[key] = true
+			return 0, DeleteOp
+		}
+		return -1, StopOp
+	})
+	if calls != deleteCount+1 || len(deleted) != deleteCount {
+		t.Fatalf("expected %d callbacks and %d deletions, got %d and %d", deleteCount+1, deleteCount, calls, len(deleted))
+	}
+	stats := m.Stats()
+	if stats.Size != numEntries-deleteCount || m.Size() != numEntries-deleteCount {
+		t.Fatalf("unexpected sizes: %d, %d", stats.Size, m.Size())
+	}
+	if stats.TotalShrinks == 0 || stats.RootBuckets >= roots {
+		t.Fatalf("expected shrink after stop, got %d shrinks and %d root buckets (was %d)", stats.TotalShrinks, stats.RootBuckets, roots)
+	}
+	for key := range numEntries {
+		v, ok := m.Load(key)
+		if deleted[key] {
+			if ok {
+				t.Fatalf("deleted key %d is still present", key)
+			}
+		} else if !ok || v != key {
+			t.Fatalf("expected (%d, true), got (%d, %v)", key, v, ok)
+		}
+	}
+}
+
+func TestMapComputeRange_StopOpNewerTableFallback(t *testing.T) {
+	m := NewMap[int, int]()
+	var keys [3]int
+	for i := range keys {
+		for key := 0; ; key++ {
+			if MapBucketIndex(m, key) == uint64(i) {
+				keys[i] = key
+				m.Store(key, 0)
+				break
+			}
+		}
+	}
+	calls := 0
+	m.ComputeRange(func(key, value int) (int, ComputeOp) {
+		calls++
+		if calls == 1 {
+			if key != keys[0] {
+				t.Fatalf("expected first callback for key %d, got %d", keys[0], key)
+			}
+			// Like the existing newer-table fallback test, deliberately
+			// replace the table while the old bucket is locked. Clear
+			// takes no bucket locks; these stores target the new table.
+			m.Clear()
+			for _, k := range keys {
+				m.Store(k, 10)
+			}
+			return value, CancelOp
+		}
+		if key != keys[1] || value != 10 {
+			t.Fatalf("expected fallback callback for (%d, 10), got (%d, %d)", keys[1], key, value)
+		}
+		return -1, StopOp
+	})
+	if calls != 2 || m.Size() != len(keys) {
+		t.Fatalf("expected 2 callbacks, size %d; got %d callbacks, size %d", len(keys), calls, m.Size())
+	}
+	for _, key := range keys {
+		if v, ok := m.Load(key); !ok || v != 10 {
+			t.Fatalf("expected (10, true) for key %d, got (%d, %v)", key, v, ok)
+		}
+	}
+	done := make(chan struct{})
+	go func() {
+		m.Store(keys[1], 20)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("deadlock: fallback stop did not release the bucket")
+	}
+}
+
+func TestMapCompute_StopOpPanics(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		keys    int
+		present bool
+	}{
+		{"present", 1, true},
+		{"missing", 1, false},
+		{"missing in full bucket", EntriesPerMapBucket, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewMap[int, int]()
+			keys := make([]int, 0, tc.keys+1)
+			for key := 0; len(keys) < tc.keys+1; key++ {
+				if MapBucketIndex(m, key) == 0 {
+					keys = append(keys, key)
+				}
+			}
+			for _, key := range keys[:tc.keys] {
+				m.Store(key, key)
+			}
+			key := keys[tc.keys]
+			if tc.present {
+				key = keys[0]
+			}
+			func() {
+				defer func() {
+					if got := recover(); got != "unexpected compute op: 3" {
+						t.Fatalf("expected StopOp panic, got %v", got)
+					}
+				}()
+				m.Compute(key, func(old int, loaded bool) (int, ComputeOp) {
+					if loaded != tc.present {
+						t.Fatalf("unexpected loaded state: %v", loaded)
+					}
+					return -1, StopOp
+				})
+			}()
+			v, ok := m.Load(key)
+			if ok != tc.present || (ok && v != key) || m.Size() != tc.keys {
+				t.Fatalf("unexpected map after panic: value %d, loaded %v, size %d", v, ok, m.Size())
+			}
+			done := make(chan struct{})
+			go func() {
+				m.Store(key, 42)
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("deadlock: bucket was not unlocked after StopOp panic")
+			}
+			if v, ok := m.Load(key); !ok || v != 42 {
+				t.Fatalf("expected (42, true), got (%d, %v)", v, ok)
+			}
+		})
+	}
+}
+
+func TestMapComputeRange_StopOpConcurrentResize(t *testing.T) {
+	const numBaseKeys = 16
+	const numExtraKeys = 2000
+	m := NewMap[int, int]()
+	for i := range numBaseKeys {
+		m.Store(i, i)
+	}
+	ready := make(chan struct{})
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		first := true
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			for i := range numExtraKeys {
+				m.Store(numBaseKeys+i, i)
+				if first && i == numExtraKeys/2 {
+					close(ready)
+				}
+			}
+			first = false
+			for i := range numExtraKeys {
+				m.Delete(numBaseKeys + i)
+			}
+			runtime.Gosched()
+		}
+	}()
+	defer func() { close(stop); <-done }()
+	<-ready
+	for range 100 {
+		calls := 0
+		m.ComputeRange(func(key, value int) (int, ComputeOp) {
+			calls++
+			return -1, StopOp
+		})
+		if calls != 1 {
+			t.Fatalf("expected one callback during resize, got %d", calls)
+		}
+	}
+	for i := range numBaseKeys {
+		if v, ok := m.Load(i); !ok || v != i {
+			t.Fatalf("expected unchanged base key %d, got (%d, %v)", i, v, ok)
+		}
+	}
+}
+
 func TestMapComputeRange_UpdateOp(t *testing.T) {
 	const numEntries = 1000
 	m := NewMap[string, int]()
