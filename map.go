@@ -218,7 +218,8 @@ type MapConfig struct {
 // to hold sizeHint entries. The capacity is treated as the minimal
 // capacity meaning that the underlying hash table will never shrink
 // to a smaller capacity. If sizeHint is zero or negative, the value
-// is ignored.
+// is ignored. NewMap panics if sizeHint is too large to derive a
+// table length from without overflowing.
 func WithPresize(sizeHint int) func(*MapConfig) {
 	return func(c *MapConfig) {
 		c.sizeHint = sizeHint
@@ -268,6 +269,10 @@ func NewMap[K comparable, V any](options ...func(*MapConfig)) *Map[K, V] {
 	var table *mapTable[K, V]
 	if c.sizeHint <= defaultMinMapTableLen*entriesPerMapBucket {
 		table = newMapTable[K, V](defaultMinMapTableLen, maphash.MakeSeed())
+	} else if c.sizeHint > math.MaxInt/4 {
+		// The derived table length would overflow int (nextPowOf2
+		// wraps and the bucket slice length goes out of range).
+		panic("size hint is too large")
 	} else {
 		tableLen := nextPowOf2(uint64((float64(c.sizeHint) / entriesPerMapBucket) / mapLoadFactor))
 		table = newMapTable[K, V](int(tableLen), maphash.MakeSeed())
