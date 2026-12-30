@@ -2070,6 +2070,21 @@ func TestNewMapWithPresize(t *testing.T) {
 	assertMapCapacity(t, NewMap[point, point](WithPresize(100)), 160)
 }
 
+func TestNewMapWithPresizeTooLarge(t *testing.T) {
+	defer func() {
+		r := recover()
+		if r == nil {
+			t.Fatal("no panic detected for overly large size hint")
+		}
+		if r != "size hint is too large" {
+			t.Fatalf("got panic %v, want size hint is too large", r)
+		}
+	}()
+	// The table length derived from this hint overflows int and
+	// used to panic with "makeslice: len out of range".
+	NewMap[int, int](WithPresize(math.MaxInt))
+}
+
 func TestDeprecatedNewMapOf(t *testing.T) {
 	m := NewMapOf[string, int]()
 	m.Store("foo", 42)
