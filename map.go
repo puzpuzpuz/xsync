@@ -852,12 +852,20 @@ func (m *Map[K, V]) computeRangeRemaining(
 		rootb.mu.Unlock()
 		for j, e := range bentries {
 			key := e.key
-			m.Compute(key, func(oldValue V, loaded bool) (V, ComputeOp) {
-				if !loaded {
-					return oldValue, CancelOp
-				}
-				return f(key, oldValue)
-			})
+			// This fallback retries entries from the old table through the current
+			// table after a concurrent resize or Clear. A key containing NaN cannot
+			// be recovered by that retry: it is not equal to itself, and
+			// maphash.Comparable may return a different bucket on each call. For
+			// concrete key types whose values are always reflexive, the compiler
+			// can remove this check; current Go does so for common int/string maps.
+			if key == key {
+				m.Compute(key, func(oldValue V, loaded bool) (V, ComputeOp) {
+					if !loaded {
+						return oldValue, CancelOp
+					}
+					return f(key, oldValue)
+				})
+			}
 			// Remove the reference to avoid preventing the copied
 			// entries from being GCed until this method finishes.
 			bentries[j] = nil
@@ -1460,6 +1468,7 @@ func (m *Map[K, V]) transfer(table, newTable *mapTable[K, V]) {
 	// (srcIdx += baseLen) in the inner loop, a single goroutine exclusively
 	// owns the write operations for its assigned destination buckets.
 	baseLen := min(tableLen, newTableLen)
+	growMask := uint64(newTableLen-1) &^ uint64(baseLen-1)
 	stride := max((baseLen>>3)/int(maxResizeHelpers), minResizeTransferStride)
 	for {
 		// Claim work by incrementing resizeIdx.
@@ -1475,7 +1484,7 @@ func (m *Map[K, V]) transfer(table, newTable *mapTable[K, V]) {
 			// Visit all source buckets that map to this destination bucket.
 			// When growing, runs once. When shrinking, runs twice.
 			for srcIdx := i; srcIdx < tableLen; srcIdx += baseLen {
-				total += transferBucketUnsafe(&table.buckets[srcIdx], newTable, m.intKey)
+				total += transferBucketUnsafe(&table.buckets[srcIdx], newTable, uint64(i), growMask, m.intKey)
 			}
 		}
 		// The exact counter stripe doesn't matter here, so pick up the one
@@ -1485,26 +1494,42 @@ func (m *Map[K, V]) transfer(table, newTable *mapTable[K, V]) {
 }
 
 // Doesn't acquire dest bucket lock.
+// Destination buckets are intentionally not locked. Each resize helper owns
+// a disjoint range of base destination buckets; routing an entry to an
+// arbitrary bucket would let helpers update the same bucket concurrently.
+// maphash.Comparable may return a different hash for a key containing NaN on
+// each call, so using the full recomputed hash would break that ownership.
+// Keep destBaseIdx and the stored h2. On grow, only the routing bits added by
+// growMask come from the new hash; on shrink, no hash is needed. Do not
+// replace this with full-hash routing without destination locking or a stable
+// cached hash, or this race will return.
 func transferBucketUnsafe[K comparable, V any](
 	b *bucketPadded,
 	destTable *mapTable[K, V],
+	destBaseIdx uint64,
+	growMask uint64,
 	intKey bool,
 ) (copied int) {
 	rootb := b
 	rootb.mu.Lock()
 	for {
+		metaw := b.meta
 		for i := range entriesPerMapBucket {
 			if eptr := b.entries[i]; eptr != nil {
 				e := (*entry[K, V])(eptr)
-				var hash uint64
-				if intKey {
-					hash = hashUint64(destTable.intSeed, toUint64(e.key))
-				} else {
-					hash = maphash.Comparable(destTable.seed, e.key)
+				h2v := uint8(metaw >> (uint(i) << 3))
+				bidx := destBaseIdx
+				if growMask != 0 {
+					var hash uint64
+					if intKey {
+						hash = hashUint64(destTable.intSeed, toUint64(e.key))
+					} else {
+						hash = maphash.Comparable(destTable.seed, e.key)
+					}
+					bidx |= h1(hash) & growMask
 				}
-				bidx := uint64(len(destTable.buckets)-1) & h1(hash)
 				destb := &destTable.buckets[bidx]
-				appendToBucket(h2(hash), e, destb)
+				appendToBucket(h2v, e, destb)
 				copied++
 			}
 		}
