@@ -2350,6 +2350,176 @@ func TestMapParallelShrinking(t *testing.T) {
 	testParallelShrinking(t, 100)
 }
 
+func testMapNaNParallelResize[K comparable](
+	t *testing.T,
+	makeKey func(int) K,
+	isNaN func(K) bool,
+) {
+	t.Helper()
+	m := NewMap[K, int]()
+	const (
+		goroutines = 8
+		perG       = 500
+		entries    = goroutines * perG
+	)
+	var wg sync.WaitGroup
+	for g := range goroutines {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range perG {
+				value := id*perG + i
+				m.Store(makeKey(value), value)
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	if got := m.Size(); got != entries {
+		t.Fatalf("size mismatch: got %d, want %d", got, entries)
+	}
+	if stats := m.Stats(); stats.TotalGrowths == 0 {
+		t.Fatal("expected NaN inserts to trigger a resize")
+	}
+	var count, sum int
+	m.Range(func(k K, v int) bool {
+		if !isNaN(k) {
+			t.Fatalf("expected NaN key, got %v", k)
+		}
+		count++
+		sum += v
+		return true
+	})
+	wantSum := entries * (entries - 1) / 2
+	if count != entries || sum != wantSum {
+		t.Fatalf("Range got count=%d sum=%d, want count=%d sum=%d", count, sum, entries, wantSum)
+	}
+}
+
+func TestMapNaNParallelResize(t *testing.T) {
+	t.Run("float64", func(t *testing.T) {
+		testMapNaNParallelResize(t, func(value int) float64 {
+			return math.NaN()
+		}, func(key float64) bool {
+			return math.IsNaN(key)
+		})
+	})
+	t.Run("struct", func(t *testing.T) {
+		type nanKey struct {
+			f  float64
+			id int
+		}
+		testMapNaNParallelResize(t, func(value int) nanKey {
+			return nanKey{f: math.NaN(), id: value}
+		}, func(key nanKey) bool {
+			return math.IsNaN(key.f)
+		})
+	})
+}
+
+func TestMapNaNShrink(t *testing.T) {
+	const (
+		regularEntries = 32_000
+		nanEntries     = 512
+		goroutines     = 8
+	)
+	m := NewMap[float64, int]()
+	for i := range regularEntries {
+		m.Store(float64(i), i)
+	}
+	for i := range nanEntries {
+		m.Store(math.NaN(), regularEntries+i)
+	}
+	if stats := m.Stats(); stats.RootBuckets <= DefaultMinMapTableLen {
+		t.Fatalf("expected a grown table, got %d root buckets", stats.RootBuckets)
+	}
+
+	var wg sync.WaitGroup
+	chunk := regularEntries / goroutines
+	for g := range goroutines {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			start := id * chunk
+			for i := start; i < start+chunk; i++ {
+				m.Delete(float64(i))
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	stats := m.Stats()
+	if stats.TotalShrinks == 0 {
+		t.Fatal("expected deleting regular keys to shrink the table")
+	}
+	if got := m.Size(); got != nanEntries {
+		t.Fatalf("size mismatch: got %d, want %d", got, nanEntries)
+	}
+	var count, sum int
+	m.Range(func(k float64, v int) bool {
+		if !math.IsNaN(k) {
+			t.Fatalf("expected NaN key, got %v", k)
+		}
+		count++
+		sum += v
+		return true
+	})
+	wantSum := nanEntries*regularEntries + nanEntries*(nanEntries-1)/2
+	if count != nanEntries || sum != wantSum {
+		t.Fatalf("Range got count=%d sum=%d, want count=%d sum=%d", count, sum, nanEntries, wantSum)
+	}
+}
+
+func TestMapNaNComputeRange_NewerTableFallback(t *testing.T) {
+	m := NewMap[float64, int](WithPresize(4096))
+	findKey := func(bucket uint64, start int) float64 {
+		t.Helper()
+		for key := start; ; key++ {
+			candidate := float64(key)
+			if MapBucketIndex(m, candidate) == bucket {
+				return candidate
+			}
+		}
+	}
+	key0 := findKey(0, 0)
+	key1 := findKey(1, int(key0)+1)
+	m.Store(key0, 0)
+	m.Store(key1, 0)
+	for i := range 512 {
+		m.Store(math.NaN(), i)
+	}
+
+	var cleared bool
+	var remaining bool
+	var nanCallbacks int
+	m.ComputeRange(func(key float64, value int) (int, ComputeOp) {
+		if !cleared && key == key0 {
+			cleared = true
+			m.Clear()
+			m.Store(key0, 10)
+			m.Store(key1, 20)
+			return value, CancelOp
+		}
+		if key == key1 {
+			remaining = true
+			return value + 1, UpdateOp
+		}
+		if remaining && math.IsNaN(key) {
+			nanCallbacks++
+		}
+		return value, CancelOp
+	})
+	if !cleared || !remaining {
+		t.Fatalf("expected table replacement and remaining scan, got cleared=%v remaining=%v", cleared, remaining)
+	}
+	if nanCallbacks != 0 {
+		t.Fatalf("expected NaN keys to be skipped in the remaining scan, got %d callbacks", nanCallbacks)
+	}
+	if v, ok := m.Load(key1); !ok || v != 21 {
+		t.Fatalf("expected (21, true) for key1, got (%d, %v)", v, ok)
+	}
+}
+
 func parallelSeqMapGrower(m *Map[int, int], numEntries int, positive bool, cdone chan bool) {
 	for i := range numEntries {
 		if positive {
